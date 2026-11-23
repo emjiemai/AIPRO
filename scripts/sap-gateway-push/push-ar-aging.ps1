@@ -33,6 +33,10 @@ $GatewayUrl = "http://localhost:3000"              # or "http://[::1]:3000" if l
 $GatewayToken = "PASTE_GATEWAY_API_TOKEN_HERE"     # API_TOKEN from the gateway's .env
 $MgmgApiHost = "PASTE_MGMG_API_HOST_HERE"          # e.g. mgmg-api-eeky.onrender.com, no https:// prefix
 $PushSecret = "PASTE_SAP_PUSH_WEBHOOK_SECRET_HERE" # SAP_PUSH_WEBHOOK_SECRET from Render
+# OMAI (warehouse manager, separate service) gets the stock tools' rows too, same secret, sent as the X-Omai-Secret
+# header. Leave as is = nothing goes to OMAI. Fill in e.g. "omai-api.onrender.com" (no https://) to start.
+$OmaiHost = "PASTE_OMAI_HOST_HERE"
+$OmaiKinds = @("stock_value", "goods_receipts", "stock_transfers", "inventory_moves")
 
 $ErrorActionPreference = "Stop"
 # Render accepts TLS 1.2+ only; older Windows PowerShell may start with TLS 1.0.
@@ -184,6 +188,20 @@ function Push-CompleteTool {
             Write-Log "  ${Tool} -> ${kind}: push failed: $($_.Exception.Message)" -Warn
             $script:Failures++
             $ok = $false
+        }
+    }
+    if ((Test-Filled $OmaiHost) -and $ok) {
+        foreach ($kind in $Kinds | Where-Object { $OmaiKinds -contains $_ }) {
+            try {
+                $bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
+                $null = Invoke-RestMethod -Method Post -Uri "https://$OmaiHost/sap/data/$kind" `
+                    -Headers @{ "X-Omai-Secret" = $PushSecret } -ContentType "application/json; charset=utf-8" `
+                    -Body $bytes -TimeoutSec 300
+                Write-Log "  ${Tool} -> OMAI ${kind}: $($rows.Count) sent."
+            } catch {
+                # OMAI is a separate service: its failure is logged, never counted against the Command Center push
+                Write-Log "  ${Tool} -> OMAI ${kind}: push failed: $($_.Exception.Message)" -Warn
+            }
         }
     }
     return $ok

@@ -15622,6 +15622,14 @@ def test_sap_history_1116() -> None:
     check_true("history SQL: read-only, days bound", "ADD_DAYS(CURRENT_DATE, ?)" in js
                and not re.search(r"\b(INSERT|UPDATE|DELETE|MERGE|DROP)\b", js) and "[-back, -back]" in js)
     check_true("goods issues (60) and goods receipts (59) told apart", '59 AS "ObjType"' in js and "SELECT 60," in js)
+    # 23.11: OMAI (separate warehouse service) can get the stock kinds too — off until $OmaiHost is filled in, its
+    # failures never counted against this push
+    omai_part = script[script.index("(Test-Filled $OmaiHost)"):script.index("# ---------------------------------------------------------- today's tools")]
+    check_true("push: OMAI is an optional second target for the stock kinds only, off by default, never a failure",
+               '$OmaiHost = "PASTE_OMAI_HOST_HERE"' in script
+               and '$OmaiKinds = @("stock_value", "goods_receipts", "stock_transfers", "inventory_moves")' in script
+               and "/sap/data/$kind" in omai_part and '"X-Omai-Secret" = $PushSecret' in omai_part
+               and "Failures" not in omai_part)
 
     today = _date(2026, 11, 16)
     hist = ph.history_rows([{"ItemCode": "A", "WhsCode": "01", "ItemName": "Fenix 8", "WhsName": "Абай", "OnHand": "3",

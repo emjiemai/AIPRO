@@ -276,3 +276,11 @@ GRANT SELECT ON "MGM"."OPDN" TO <HANA_USER>;  -- and the same for PDN1, OWTR, WT
 ```
 
 Without it each tool answers «insufficient privilege» and the push logs a warning; nothing else breaks.
+
+## OMAI as a second target (2026-11-23)
+
+`push-ar-aging.ps1` → `$OmaiHost` (default `PASTE_OMAI_HOST_HERE` = off). When filled in, the rows of `stock_value`,
+`goods_receipts`, `stock_transfers` and `inventory_moves` — the same `{"rows", "complete"}` body the Command Center
+gets — also go to `POST https://<OmaiHost>/sap/data/<kind>` with header `X-Omai-Secret: <SAP_PUSH_WEBHOOK_SECRET>`.
+OMAI reads the HANA column names as they are (`omai/connectors/sap_b1.py`). An OMAI failure is logged only.
+

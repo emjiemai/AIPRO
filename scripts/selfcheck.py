@@ -15622,6 +15622,15 @@ def test_sap_history_1116() -> None:
     check_true("history SQL: read-only, days bound", "ADD_DAYS(CURRENT_DATE, ?)" in js
                and not re.search(r"\b(INSERT|UPDATE|DELETE|MERGE|DROP)\b", js) and "[-back, -back]" in js)
     check_true("goods issues (60) and goods receipts (59) told apart", '59 AS "ObjType"' in js and "SELECT 60," in js)
+    # 27.11: settings in push-settings.ps1 next to the script, so a newer script replaces the old one as it is
+    example = (root / "scripts" / "sap-gateway-push" / "push-settings.example.ps1").read_text(encoding="utf-8")
+    load = script.index(". $SettingsFile")
+    check_true("push: settings file read after the defaults and before they are used; example has the four values; "
+               "the real one never committed",
+               script.index('$PushSecret = "PASTE_') < load < script.index("$gatewayHeaders = @{")
+               and "if ($PSScriptRoot) {" in script and "Settings read from: $SettingsFrom" in script
+               and all(f"${v} = " in example for v in ("GatewayUrl", "GatewayToken", "MgmgApiHost", "PushSecret"))
+               and "scripts/sap-gateway-push/push-settings.ps1" in (root / ".gitignore").read_text(encoding="utf-8"))
     # 23.11: OMAI (separate warehouse service) can get the stock kinds too — off until $OmaiHost is filled in, its
     # failures never counted against this push
     omai_part = script[script.index("(Test-Filled $OmaiHost)"):script.index("# ---------------------------------------------------------- today's tools")]

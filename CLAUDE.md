@@ -310,7 +310,7 @@ A2, A3, A4, B1, B2, B4, E1, F2 — the Lead Agent, resumed 2026-09-30). Goal:
   on a server in Uzbekistan + masking before AI — **not met today**; AmoCRM; who gets PULSE; n8n or
   this service; Microsoft 365). Three businesses: GARMIN, PRIMUS (B2B equipment), LONDRY
   (self-service laundries, tokens/cash). All links: `docs/links.md`.
-- SAP: push every 30 min as Windows task "MGMG SAP push" (`install-task.ps1`). The missing columns
+- SAP: push every 30 min as Windows task "MGMG SAP push" (`install-task.ps1`). **27.11:** settings in `push-settings.ps1` beside the script (git-ignored); the gateway PC still runs the 29.10 gateway — history tools (16.11) never arrived; one task serves both backends (OMAI reads mgmg-db as `omai_reader`). The missing columns
   (so'm totals, `SlpName`, `CreateDate`/`CreateTS`, `ObjType`, `CodeBars`, credit notes, entered-late
   sales) and `get_supplier_balances` are written in `sap-gateway/` (2026-10-09); supplier balances
   **arrive** (09.10, every column). An older duplicate Windows task also runs at :17/:47 — delete it. Billz → SAP check is on **trial** (results to the admin) until the owner

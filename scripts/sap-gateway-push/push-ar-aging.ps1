@@ -38,6 +38,18 @@ $PushSecret = "PASTE_SAP_PUSH_WEBHOOK_SECRET_HERE" # SAP_PUSH_WEBHOOK_SECRET fro
 $OmaiHost = "PASTE_OMAI_HOST_HERE"
 $OmaiKinds = @("stock_value", "goods_receipts", "stock_transfers", "inventory_moves")
 
+# Since 2026-11-27 the values above can live in push-settings.ps1 next to this script (copy
+# push-settings.example.ps1, fill it in once). It is read after the defaults above, so a newer copy of this script
+# can simply replace the old one -- nothing to type in again. Keep push-settings.ps1 out of chats and repos.
+$SettingsFrom = "this script"
+if ($PSScriptRoot) {   # empty when the script is pasted into a console instead of run as a file
+    $SettingsFile = Join-Path $PSScriptRoot "push-settings.ps1"
+    if (Test-Path $SettingsFile) {
+        . $SettingsFile
+        $SettingsFrom = "push-settings.ps1"
+    }
+}
+
 $ErrorActionPreference = "Stop"
 # Render accepts TLS 1.2+ only; older Windows PowerShell may start with TLS 1.0.
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -259,6 +271,7 @@ function Push-GatewayTool {
 
 function Test-Setup {
     Write-Host "Checking the setup (nothing is pushed) ..."
+    Write-Host "  Settings read from: $SettingsFrom."
     try {
         $health = Invoke-RestMethod -Uri "https://$MgmgApiHost/health" -TimeoutSec 60
         Write-Host "  Command Center ($MgmgApiHost): reachable ($($health.status))."
@@ -318,7 +331,7 @@ function Test-Setup {
 # ------------------------------------------------------------------- main
 
 if (-not (Test-Filled $MgmgApiHost) -or -not (Test-Filled $PushSecret) -or -not (Test-Filled $GatewayToken)) {
-    Write-Log "Fill in `$GatewayToken, `$MgmgApiHost and `$PushSecret at the top of this file first." -Warn
+    Write-Log "Fill in `$GatewayToken, `$MgmgApiHost and `$PushSecret in push-settings.ps1 (copy push-settings.example.ps1) or at the top of this file." -Warn
     exit 2
 }
 

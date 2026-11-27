@@ -16,3 +16,4 @@ n8n/files/
 # impeccable design skill: review captures and decision-page answers stay local (2026-10-22)
 .impeccable/review/
 .impeccable/questions/
+scripts/sap-gateway-push/push-settings.ps1

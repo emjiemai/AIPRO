@@ -31,12 +31,17 @@ the first run after it appears — nothing to change in the script:
 
 ## Setup
 
-1. Open `push-ar-aging.ps1` in Notepad and fill in the four values at the
-   top — the same four as before:
+1. Copy `push-settings.example.ps1` to `push-settings.ps1` in the same folder (e.g. `C:\mgmg-push\`) and fill in
+   the four values (since 2026-11-27; before, they were typed at the top of the script — that still works):
    - `$GatewayUrl` — `http://localhost:3000` (or `http://[::1]:3000`)
    - `$GatewayToken` — `API_TOKEN` from the gateway's `.env`
    - `$MgmgApiHost` — `mgmg-api-eeky.onrender.com`
    - `$PushSecret` — `SAP_PUSH_WEBHOOK_SECRET` from Render (`mgmg-shared`)
+
+   The script reads `push-settings.ps1` after its own defaults, so a newer `push-ar-aging.ps1` simply replaces the
+   old one — nothing to type in again. `push-settings.ps1` is never committed (`.gitignore`) and never sent in a
+   chat. **One task serves both backends:** it pushes to mgmg-api; OMAI reads the same data from mgmg's database
+   (`omai_reader`), so `$OmaiHost` stays as it is.
 2. Check the setup (pushes nothing):
    ```powershell
    powershell -ExecutionPolicy Bypass -File push-ar-aging.ps1 -Check

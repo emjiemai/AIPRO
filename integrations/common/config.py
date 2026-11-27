@@ -243,6 +243,14 @@ class Settings(BaseSettings):
     company_mission: str = ""
     cheque_reader_enabled: bool = True
     cheque_recipient_roles: str = "buxgalteriya"
+    # AIPRO — the procurement agent (2026-11-24, integrations/procurement/, spec 38). Off until switched on: /xarid
+    # (upload an Excel order → BUY / ADJUST / WAIT / DO NOT ORDER / HOLD workbook, the Director approves) and the
+    # 30-minute watch. Who may upload besides the Director (comma-separated role slugs; never «it» — IT sees no
+    # figures); who gets the cash figures; the 08:30 shortage digest to the Director (off by default).
+    aipro_enabled: bool = False
+    aipro_upload_roles: str = ""
+    aipro_cash_roles: str = "moliya"
+    aipro_digest_enabled: bool = False
 
     # --- Lead Agent on/off ---
     # Off unless explicitly turned on: every run spends SerpAPI, Tavily and

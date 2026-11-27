@@ -434,6 +434,12 @@ async def _handle_callback(callback: dict[str, Any], run_id: uuid.UUID, backgrou
     if duty_outcome is not None:
         return duty_outcome
 
+    # AIPRO: supplier / company / date / currency choices and the Director's ✅ / ❌ (procurement/flow.py, 24.11).
+    if prefix == "aip":
+        from integrations.procurement import flow as aipro_flow
+
+        return await aipro_flow.handle_callback(prefix, rest, callback, run_id, background) or "unrecognized"
+
     # Excused days: the explanation card's ⬜ / ↩ and /sababli (excused.py, 2026-10-23).
     excused_outcome = await excused.handle_callback(prefix, rest, callback, run_id)
     if excused_outcome is not None:
@@ -1397,6 +1403,14 @@ async def _handle_message(message: dict[str, Any], run_id: uuid.UUID, background
     excused_outcome = await excused.handle_message(employee, message, run_id)
     if excused_outcome is not None:
         return excused_outcome
+
+    # /xarid — AIPRO, the procurement agent (integrations/procurement/flow.py, 2026-11-24): an Excel order, its
+    # questions and the file itself; off (None) unless AIPRO_ENABLED and the sender may upload.
+    from integrations.procurement import flow as aipro_flow
+
+    aipro_outcome = await aipro_flow.handle_message(employee, message, run_id, background)
+    if aipro_outcome is not None:
+        return aipro_outcome
 
     if employee["role"] != DIRECTOR_ROLE:
         return await _handle_employee_message(employee, message, run_id, background)

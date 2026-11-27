@@ -2187,3 +2187,89 @@ CREATE TABLE IF NOT EXISTS greetings_sent (
     sent_at      TIMESTAMPTZ  NOT NULL DEFAULT now(),
     PRIMARY KEY (day, employee_id, kind, key)
 );
+
+-- AIPRO — the procurement agent (2026-11-24, docs/agent-specs/38-aipro.md, integrations/procurement/). Company
+-- figures: none of these tables is open on /db or copied to IT's local database (db_viewer: closed until listed).
+-- Policy: one JSON document per version; the newest wins; the agent only reads it (policy.py DEFAULTS fill gaps).
+CREATE TABLE IF NOT EXISTS aipro_policy (
+    version     INTEGER      PRIMARY KEY,
+    body        JSONB        NOT NULL,
+    set_by      TEXT         NOT NULL,
+    note        TEXT,
+    created_at  TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+-- Approved supplier code → SAP item code (and supplier units → SAP units). supplier = SAP CardCode, or '*' for any.
+CREATE TABLE IF NOT EXISTS aipro_sku_map (
+    supplier       TEXT         NOT NULL,
+    supplier_code  TEXT         NOT NULL,  -- upper case, no spaces (mapping.norm_code)
+    item_code      TEXT         NOT NULL,
+    unit_factor    NUMERIC      NOT NULL DEFAULT 1 CHECK (unit_factor > 0),
+    set_by         TEXT,
+    created_at     TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    PRIMARY KEY (supplier, supplier_code)
+);
+-- Customer deposits finance has verified as cleared, by the customer / project reference written on the order line.
+-- Until a line's reference is here, a project line is HOLD (spec: never treat expected receipts as cleared cash).
+CREATE TABLE IF NOT EXISTS aipro_deposits (
+    ref          TEXT         PRIMARY KEY,
+    amount_usd   NUMERIC      NOT NULL CHECK (amount_usd > 0),
+    cleared_on   DATE         NOT NULL,
+    verified_by  TEXT         NOT NULL,
+    note         TEXT,
+    created_at   TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+-- The frozen inputs of a run (only the items and lines it used), so the same snapshot + policy + code reproduce it.
+CREATE TABLE IF NOT EXISTS aipro_snapshots (
+    id          TEXT         PRIMARY KEY,
+    taken_at    TIMESTAMPTZ  NOT NULL,
+    body        JSONB        NOT NULL,
+    created_at  TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+-- One uploaded order: the conversation (collecting), the analysis, the decision.
+CREATE TABLE IF NOT EXISTS aipro_runs (
+    id                    UUID         PRIMARY KEY DEFAULT gen_random_uuid(),
+    uploader_telegram_id  BIGINT       NOT NULL,
+    uploader_role         TEXT,
+    status                TEXT         NOT NULL DEFAULT 'collecting'
+                              CHECK (status IN ('collecting', 'analysed', 'approved', 'rejected', 'superseded',
+                                                'cancelled', 'failed', 'expired')),
+    step                  TEXT,        -- while collecting: file / supplier / company / date / currency
+    choices               JSONB,       -- the supplier buttons offered ([[CardCode, name], …]), by index
+    file_hash             TEXT,
+    file_name             TEXT,
+    supplier              TEXT,
+    supplier_codes        TEXT[]       NOT NULL DEFAULT '{}',
+    company               TEXT,
+    target_date           DATE,
+    currency              TEXT,
+    lines                 JSONB,       -- the parsed order rows, as written
+    mappings              JSONB,       -- row → SAP item code, factor, how
+    results               JSONB,       -- engine.as_record per line
+    totals                JSONB,
+    snapshot_id           TEXT,        -- aipro_snapshots.id (no FK: old snapshots of closed runs are pruned)
+    policy_version        INTEGER,
+    code_version          TEXT,
+    fingerprint           TEXT,
+    error                 TEXT,
+    created_at            TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    analysed_at           TIMESTAMPTZ,
+    last_checked_at       TIMESTAMPTZ,
+    decided_at            TIMESTAMPTZ,
+    decided_by            BIGINT
+);
+CREATE INDEX IF NOT EXISTS idx_aipro_runs_uploader ON aipro_runs (uploader_telegram_id, status);
+-- The same file for the same supplier is one live run: a re-upload or a retry never makes a second one (test 7).
+CREATE UNIQUE INDEX IF NOT EXISTS uq_aipro_runs_live_file ON aipro_runs (file_hash, coalesce(supplier, ''))
+    WHERE status IN ('analysed', 'approved') AND file_hash IS NOT NULL;
+-- The approval: exactly what was approved. One per run (a retried tap can't approve twice); a change to price,
+-- quantity or terms needs a new run and a new approval.
+CREATE TABLE IF NOT EXISTS aipro_approvals (
+    run_id         UUID         PRIMARY KEY REFERENCES aipro_runs(id),
+    approved_by    BIGINT       NOT NULL,
+    approved_at    TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    fingerprint    TEXT         NOT NULL,
+    lines          JSONB        NOT NULL,  -- [{item_code, qty, unit_price_usd, supplier, payment_terms, incoterm}]
+    max_spend_usd  NUMERIC      NOT NULL,
+    status         TEXT         NOT NULL DEFAULT 'valid' CHECK (status IN ('valid', 'void')),
+    void_reason    TEXT
+);

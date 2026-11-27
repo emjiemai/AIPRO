@@ -16125,6 +16125,364 @@ def test_task_ladder_fixes_1113() -> None:
     check("every task event has a PULSE label", [e for e in events if e not in pulse_data.TASK_EVENT_LABELS], [])
 
 
+def test_aipro() -> None:
+    """2026-11-24: AIPRO, the procurement agent (spec 38) — the reading, the rules and the spec's eight acceptance
+    tests, offline."""
+    print("AIPRO — procurement agent")
+    import asyncio
+    import io
+    import uuid
+    import zipfile
+    from datetime import datetime, timedelta, timezone
+
+    from openpyxl import Workbook, load_workbook
+
+    from integrations.common.config import settings
+    from integrations.procurement import costing, engine, excel_in, excel_out, flow, mapping, snapshot, store, watch
+    from integrations.procurement import policy as pol
+    from integrations.procurement.models import (
+        ADJUST, BUY, DO_NOT_ORDER, HOLD, WAIT, Item, Mapping, OpenLine, OrderLine, Snapshot, SourceInfo)
+
+    today = date(2026, 11, 24)
+    now = datetime(2026, 11, 24, 9, tzinfo=timezone.utc)
+    rate = 40 / 59  # 45 days' lead + 14 days' review → a forecast of 40 over the horizon
+
+    def item(code="X", **kw):
+        base = dict(name=f"Item {code}", on_hand=12, sold_90d=rate * 90, sales_value_90d=rate * 90 * 300,
+                    in_stock_days_90d=90, weekly_sales=[5] * 12, last_price=150, suppliers={"S1"})
+        base.update(kw)
+        return Item(code, **base)
+
+    def snap(items, po=(), so=(), cash=None, sources_at=now, **kw):
+        srcs = {n: SourceInfo(n, sources_at) for n in ("sap_stock", "sap_po", "sap_so", "sap_sales", "sap_products")}
+        return Snapshot("s", now, today, {i.code: i for i in items}, list(po), list(so), srcs, cash_uzs=cash, **kw)
+
+    def po(code="X", qty=8.0, days=20, entry=1):
+        return OpenLine(entry, 0, code, qty, today + timedelta(days=days), "S1", doc_date=today - timedelta(days=25))
+
+    def so(code="X", qty=10.0, days=10, entry=2):
+        return OpenLine(entry, 0, code, qty, today + timedelta(days=days), "C1")
+
+    def policy(**kw):
+        base = {"critical_items": ["X"], "critical_min_stock": 5, "critical_service_level": 0.8}
+        base.update(kw)
+        return pol.build(base)
+
+    def run(lines, s, p, maps=None, **kw):
+        maps = maps or {l.row_no: Mapping(l.code, how="item_code") for l in lines}
+        return engine.analyse(lines, maps, s, p, supplier="S1", supplier_codes=["S1"], **kw)
+
+    def line(row=2, code="X", qty=50, **kw):
+        base = dict(price=150, currency="USD")
+        base.update(kw)
+        return OrderLine(row, str(row), code, qty=qty, **base)
+
+    # ---- the spec's worked example: F 10 + U 30 + SS 5 − S 12 − I 8 = 25 → a request for 50 becomes ADJUST 25
+    s = snap([item()], po=[po()], so=[so()])
+    a = run([line()], s, policy())
+    r = a.results[0]
+    check("spec example: F, U, SS, S, I", [r.evidence[k] for k in ("F", "U", "SS", "S", "I", "need")],
+          [10.0, 30.0, 5.0, 12.0, 8.0, 25.0])
+    check("spec example: 50 asked → ADJUST 25", (r.decision, r.qty, r.reason), (ADJUST, 25.0, "NEED_LOWER"))
+    check("lead time from the supplier's open POs (25 days ago → due in 20)", (r.evidence["lead_days"],
+                                                                                r.evidence["lead_source"]),
+          (45, "open_po_history"))
+    check("asked exactly the need → BUY", run([line(qty=25)], s, policy()).results[0].decision, BUY)
+    check("asked less → ADJUST up", (lambda x: (x.decision, x.qty, x.reason))(run([line(qty=10)], s, policy()).results[0]),
+          (ADJUST, 25.0, "NEED_HIGHER"))
+
+    # ---- acceptance 1: one sale / one PO counts once; partial receipts reduce the remaining inbound
+    sales_line = {"ObjType": "13", "DocEntry": 7, "LineNum": 0, "ItemCode": "X", "Quantity": 3, "DocDate": "2026-11-20"}
+    weekly = snapshot.weekly_sales([sales_line, dict(sales_line)], [], today)
+    check("1: a sales line pushed twice counts once", sum(weekly["X"]), 3.0)
+    credit = {"ObjType": "14", "DocEntry": 8, "LineNum": 0, "ItemCode": "X", "Quantity": 1, "DocDate": "2026-11-21"}
+    check("1: a credit note nets the week", sum(snapshot.weekly_sales([sales_line, credit], [], today)["X"]), 2.0)
+    po_rows = [{"DocEntry": 5, "LineNum": 0, "ItemCode": "X", "Quantity": 10, "OpenQty": 4, "ShipDate": "2026-12-10",
+                "CardCode": "S1"}]
+    lines_once = snapshot.open_lines(po_rows + po_rows)
+    check("1: a PO line pushed twice counts once, by its OpenQty (6 of 10 already received)",
+          (len(lines_once), lines_once[0].qty), (1, 4.0))
+    check("1: a closed PO line is not inbound", snapshot.open_lines([dict(po_rows[0], LineStatus="C")]), [])
+    received = snap([item(on_hand=18)], po=[po(qty=2)], so=[so()])  # 6 of the PO's 8 arrived: stock +6, open 2
+    p_before = engine.plan_item(item(), snap([item()], po=[po()], so=[so()]), policy(), "A")
+    p_after = engine.plan_item(received.items["X"], received, policy(), "A")
+    check("1: a receipt moves units from I to S — the need is unchanged",
+          (round(p_before.raw_need, 6), round(p_after.raw_need, 6)), (25.0, 25.0))
+    items_b = snapshot.build_items(
+        [{"ItemCode": "X", "ItemName": "X", "OnHand": 99}], [{"ItemCode": "X", "WhsCode": "01", "OnHand": 5},
+                                                             {"ItemCode": "X", "WhsCode": "06", "OnHand": 3}],
+        [{"ItemCode": "X", "WhsCode": "01", "Quantity": 9, "LineTotal": 900}],
+        [{"WhsCode": "01", "WhsName": "Garmin Abay"}, {"WhsCode": "06", "WhsName": "Garmin faulty"}],
+        stock_days={"": 30, "X": 60}, weekly={}, po=[], receipts=[("X", "S9", date(2026, 1, 5))])
+    x = items_b["X"]
+    check("1: stock from the warehouses (faulty kept apart, OITM total not added)", (x.on_hand, x.faulty), (5.0, 3.0))
+    check("1: sales only from SAP (Billz reaches SAP as invoices)", (x.sold_90d, x.sales_value_90d), (9.0, 900.0))
+    check("in-stock days and suppliers from history and receipts", (x.in_stock_days_90d, x.suppliers, x.last_receipt),
+          (60, {"S9"}, date(2026, 1, 5)))
+    hist = [(today - timedelta(days=d), "X", 1.0 if d % 2 else 0.0) for d in range(1, 31)]
+    days = snapshot.in_stock_days(hist, set(), today)
+    check("stock-out days are not demand: 15 of 30 known days in stock + 60 unknown", (days["X"], days[""]), (75, 60))
+    check("under 7 known days → no stock history", snapshot.in_stock_days(hist[:3], set(), today), None)
+
+    # ---- acceptance 2: forecast and firm orders never overlap; reservations once; late inbound can't cover
+    p_big = engine.plan_item(item(), snap([item()], so=[so(qty=50)]), policy(), "A")
+    check("2: firm orders consume the forecast (F 50 ≥ forecast 40 → U 0)", (p_big.F, round(p_big.U, 6)), (50.0, 0.0))
+    committed = item(committed=10)
+    p_c = engine.plan_item(committed, snap([committed], so=[so()]), policy(), "A")
+    check("2: stock committed to an order inside F stays in S (never deducted twice)", p_c.S, 12.0)
+    p_far = engine.plan_item(committed, snap([committed], so=[so(), so(qty=5, days=200, entry=3)]), policy(), "A")
+    check("2: stock reserved for an order after the horizon leaves S", (p_far.S, p_far.reserved_beyond), (7.0, 5.0))
+    late = item(on_hand=0, sold_90d=0, sales_value_90d=0, weekly_sales=[])
+    s_late = snap([late], po=[po(qty=10, days=30)], so=[so(qty=10, days=5)])
+    p_late = engine.plan_item(late, s_late, pol.build({}), "C")
+    check("2: a receipt on day 30 can't cover a customer's day 5 — shortage flagged on day 5",
+          (p_late.shortage_date, p_late.shortfall_before_arrival, "SHORTAGE_BEFORE_ARRIVAL" in p_late.notes),
+          (today + timedelta(days=5), 10.0, True))
+    far_po = OpenLine(1, 0, "X", 8, today + timedelta(days=120), "S1")  # no order date: lead time from policy (45)
+    p_after_h = engine.plan_item(item(), snap([item()], po=[far_po], so=[so()]), policy(), "A")
+    check("2: a PO due after the horizon is not inbound", (p_after_h.I, p_after_h.uncertain_inbound), (0.0, 8.0))
+
+    # ---- acceptance 3: discounts, aged stock and MOQ can't make an unjustified purchase
+    disc = run([line(discount=50)], s, policy()).results[0]
+    check("3: a 50 % discount doesn't change the quantity", (disc.decision, disc.qty), (ADJUST, 25.0))
+    check("3: …only the price", disc.unit_price_usd, 75.0)
+    aged = item("Y", on_hand=400, sold_90d=0, sales_value_90d=0, weekly_sales=[], last_receipt=date(2024, 1, 1))
+    r_aged = run([line(code="Y", qty=100, discount=60)], snap([aged]), policy()).results[0]
+    check("3: aged stock, no demand, a discount → DO NOT ORDER 0", (r_aged.decision, r_aged.qty, r_aged.reason),
+          (DO_NOT_ORDER, 0.0, "NO_DEMAND"))
+    covered = item(on_hand=200)
+    r_moq = run([line(qty=100)], snap([covered], so=[so()]), policy(order_rules={"X": {"moq": 100, "pack": 10}})).results[0]
+    check("3: no need → the MOQ creates no order", (r_moq.decision, r_moq.qty), (WAIT, 0.0))
+    r_round = run([line(qty=25)], s, policy(order_rules={"X": {"moq": 40, "pack": 10}})).results[0]
+    check("3: need 25, MOQ 40, pack 10 → 40, flagged", (r_round.decision, r_round.qty, "MOQ_ROUNDED" in r_round.reasons),
+          (ADJUST, 40.0, True))
+    check("round_order", [engine.round_order(x, 12, 5) for x in (0, 1, 13, 21)], [0.0, 15.0, 15.0, 25.0])
+    s_cash = snap([item()], po=[po()], so=[so()], cash=12800 * 2000)  # $2,000 of cash; the basket is $3,750 + VAT
+    a_cash = run([line()], s_cash, policy())
+    check("3: over the cash → cut (the firm part kept)", (a_cash.results[0].decision, a_cash.results[0].reason,
+                                                          a_cash.cash_cut_usd > 0), (ADJUST, "CASH_LIMIT", True))
+    check("3: after the cut the basket fits the dated cash",
+          costing.worst_gap(a_cash.payments, [], a_cash.cash_available_usd, today + timedelta(days=90))[0], 0.0)
+
+    # ---- acceptance 4: unknown SKU, stale critical data, missing cost, unverified deposit → HOLD (never invented)
+    r_unknown = run([line(code="NOPE")], s, policy(), maps={2: Mapping(None, problem="UNKNOWN_SKU")}).results[0]
+    check("4: unknown SKU → HOLD, quantity blank", (r_unknown.decision, r_unknown.qty, r_unknown.reason),
+          (HOLD, None, "UNKNOWN_SKU"))
+    stale = snap([item()], po=[po()], so=[so()], sources_at=now - timedelta(hours=10))
+    r_stale = run([line()], stale, policy()).results[0]
+    check("4: stale SAP stock (10 h > 6 h) → HOLD", (r_stale.decision, r_stale.reason), (HOLD, "STALE_DATA"))
+    no_price = item(last_price=None)
+    r_cost = run([line(price=None)], snap([no_price], po=[po()], so=[so()]), policy()).results[0]
+    check("4: no price in the file nor in SAP → HOLD", (r_cost.decision, r_cost.reason), (HOLD, "MISSING_COST"))
+    r_fx = run([line(currency="KZT")], s, policy()).results[0]
+    check("4: a currency without a rate → HOLD", r_fx.reason, "MISSING_FX")
+    r_dep = run([line(ref="Hilton")], s, policy()).results[0]
+    check("4: a project line without a verified deposit → HOLD", (r_dep.decision, r_dep.reason),
+          (HOLD, "DEPOSIT_UNVERIFIED"))
+    s_dep = snap([item()], po=[po()], so=[so()], deposits={"Hilton": 5000.0})
+    check("4: the verified deposit releases it", run([line(ref="Hilton")], s_dep, policy()).results[0].decision, ADJUST)
+    s_nocash = snap([item()], po=[po()], so=[so()])
+    check("4: cash required and unreadable → HOLD", run([line()], s_nocash, policy(cash_required=True)).results[0].reason,
+          "CASH_UNKNOWN")
+
+    # ---- acceptance 5: expiry, critical spares, season, FX shock, delayed supply, credit withdrawal
+    r_life = run([line()], s, policy(shelf_life_days={"X": 40}, expiry_margin_days=10)).results[0]
+    check("5: shelf life caps the quantity (FEFO)", (r_life.qty < 25, "EXPIRY_CAP" in r_life.reasons), (True, True))
+    spare = item("P", on_hand=0, sold_90d=0, sales_value_90d=0, weekly_sales=[])
+    r_spare = run([line(code="P", qty=1)], snap([spare]), policy(critical_items=["P"], critical_min_stock=1)).results[0]
+    check("5: a critical spare with no recent sales is still kept (BUY 1)", (r_spare.decision, r_spare.qty), (BUY, 1.0))
+    r_nospare = run([line(code="P", qty=1)], snap([spare]), policy(critical_items=[])).results[0]
+    check("5: the same item, not critical → DO NOT ORDER", r_nospare.decision, DO_NOT_ORDER)
+    r_season = run([line()], s, policy(season_index={"*": {str(m): 0.5 for m in range(1, 13)}})).results[0]
+    check("5: a seasonal decline lowers the quantity", r_season.qty < 25, True)
+    eur = run([line(currency="EUR", price=100)], s, policy())
+    scen = {x["scenario"]: x for x in eur.scenarios}
+    check("5: an FX shock makes the EUR basket dearer", scen["disruption"]["recommended_spend_usd"] >
+          scen["base"]["recommended_spend_usd"], True)
+    overdue = snap([item()], po=[OpenLine(1, 0, "X", 8, today - timedelta(days=40), "S1")], so=[so()])
+    r_over = run([line()], overdue, policy()).results[0]
+    check("5: a PO 40 days late is not counted as inbound → more to buy", (r_over.qty, "OVERDUE_PO" in r_over.reasons),
+          (33.0, True))
+    s_credit = snap([item()], po=[po()], so=[so()], cash=12800 * 4300)
+    a_credit = run([line(payment_terms="net 60")], s_credit, policy(vat_pct=0))
+    scen = {x["scenario"]: x for x in a_credit.scenarios}
+    check("5: on credit it fits; supplier credit withdrawn (pay upfront) → cut", (scen["base"]["cash_cut_usd"],
+                                                                                 scen["disruption"]["cash_cut_usd"] > 0),
+          (0.0, True))
+    check("payment terms read", [costing.parse_terms(t) for t in ("30% advance, 70% net 30", "100% предоплата", "",
+                                                                    "advance 40% / balance 60%")],
+          [[costing.Term(0.3, "order"), costing.Term(0.7, "arrival", 30)], [costing.Term(1.0, "order")], None,
+           [costing.Term(0.4, "order"), costing.Term(0.6, "arrival", 0)]])
+
+    # ---- acceptance 6: same snapshot + version → same result; the workbook's totals = the engine's
+    a1, a2 = run([line(), line(row=3, qty=5)], s, policy()), run([line(), line(row=3, qty=5)], s, policy())
+    check("6: same inputs → same fingerprint", engine.fingerprint(a1), engine.fingerprint(a2))
+    body = snapshot.to_body(s, {"X"})
+    thawed = snapshot.from_body(body, "s")
+    check("6: the stored snapshot reproduces the decisions", engine.fingerprint(run([line(), line(row=3, qty=5)],
+                                                                                    thawed, policy())),
+          engine.fingerprint(a1))
+    check("6: snapshot id is the body's hash", snapshot.body_id(body), snapshot.body_id(snapshot.to_body(thawed, {"X"})))
+    check("shared need: a second line of the same item gets only what is left", (a1.results[0].qty, a1.results[1].decision,
+                                                                                 "SHARED_NEED" in a1.results[1].reasons),
+          (25.0, WAIT, True))
+    wb_bytes = excel_out.write(a1, s, policy(), show_cash=True)
+    wb = load_workbook(io.BytesIO(wb_bytes))
+    check("6: the six contract sheets", wb.sheetnames, ["Summary", "Order_Review", "Additional_Items", "Stock_Demand",
+                                                        "Cash_Risk", "Sources_Exceptions"])
+    ws = wb["Order_Review"]
+    rows_ = list(ws.iter_rows(min_row=2, max_row=3, values_only=True))
+    check("6: BUY/ADJUST show the quantity, WAIT shows 0", (rows_[0][8], rows_[1][8]), (25, 0))
+    total_cell = ws.cell(row=4, column=19).value
+    check("6: the workbook total = the engine's", (total_cell, round(engine.totals(a1.results)["recommended_spend_usd"], 2)),
+          (3750.0, 3750.0))
+    check("frozen header and filter", (ws.freeze_panes, bool(ws.auto_filter.ref)), ("A2", True))
+    a_hold = run([line(code="NOPE")], s, policy(), maps={2: Mapping(None, problem="UNKNOWN_SKU")})
+    ws_h = load_workbook(io.BytesIO(excel_out.write(a_hold, s, policy(), show_cash=True)))["Order_Review"]
+    check("HOLD's quantity stays blank in the workbook", ws_h.cell(row=2, column=9).value, None)
+
+    # ---- acceptance 7: no second approval; a changed price / quantity / terms needs a new one
+    approved = store.approval_lines(a1)
+    check("7: the approval is exactly the purchase lines", [(x["item_code"], x["qty"]) for x in approved], [("X", 25.0)])
+    check("7: the same purchase is covered", store.approval_covers(approved, approved)[0], True)
+    for label, change in (("quantity", {"qty": 30}), ("price", {"unit_price_usd": 160}),
+                          ("terms", {"payment_terms": "100% advance"}), ("item", {"item_code": "Z"})):
+        check(f"7: a changed {label} needs a new approval",
+              store.approval_covers(approved, [dict(approved[0], **change)])[0], False)
+    calls: list = []
+
+    async def conflict(sql, params=None):
+        calls.append(sql)
+        return None  # ON CONFLICT DO NOTHING: the run already had its approval
+
+    real_fetch = store.fetch_one
+    store.fetch_one = conflict
+    try:
+        check("7: a retried tap doesn't approve twice", asyncio.run(store.record_approval(str(uuid.uuid4()), 1, a1)),
+              False)
+    finally:
+        store.fetch_one = real_fetch
+    check("7: the approval insert is ON CONFLICT DO NOTHING", "ON CONFLICT (run_id) DO NOTHING" in calls[0], True)
+    moved = engine.decisions_changed([{"row_no": 2, "decision": ADJUST, "qty": 25.0}], run([line()], overdue, policy()))
+    check("a decision that moved on fresh data is found (re-approval needed)", moved, [(2, ADJUST, ADJUST, 25.0, 33.0)])
+
+    # ---- acceptance 8: macros and unsafe files refused, permissions, no formulas, no cash for others
+    def zipped(names):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            for n in names:
+                z.writestr(n, "x")
+        return buf.getvalue()
+
+    for name, content, code in (("o.xlsm", b"", "MACRO_FILE"), ("o.xls", b"", "OLD_FORMAT"), ("o.pdf", b"", "NOT_XLSX"),
+                                ("o.xlsx", b"not a zip", "NOT_XLSX"),
+                                ("o.xlsx", zipped(["[Content_Types].xml", "xl/vbaProject.bin"]), "MACRO_FILE")):
+        try:
+            excel_in.check_file(content, name)
+            got = "accepted"
+        except excel_in.OrderFileError as exc:
+            got = exc.code
+        check(f"8: {name} refused ({code})", got, code)
+    saved = (settings.aipro_upload_roles, settings.aipro_cash_roles, settings.aipro_enabled)
+    try:
+        settings.aipro_upload_roles, settings.aipro_cash_roles = "garmin_manager,it", "moliya"
+        check("8: who may upload", [flow.may_upload({"role": r}) for r in ("operatsion_direktor", "garmin_manager", "it", "ombor")],
+              [True, True, False, False])
+        check("8: who sees cash", [flow.sees_cash(r) for r in ("operatsion_direktor", "moliya", "garmin_manager")],
+              [True, True, False])
+        settings.aipro_enabled = False
+        check("off: /xarid is not taken", asyncio.run(flow.handle_message(
+            {"role": "operatsion_direktor", "telegram_user_id": 1}, {"text": "/xarid"}, uuid.uuid4())), None)
+    finally:
+        settings.aipro_upload_roles, settings.aipro_cash_roles, settings.aipro_enabled = saved
+    evil = item("E", name="=HYPERLINK(\"http://x\",\"y\")")
+    a_evil = run([line(code="E")], snap([evil]), policy())
+    wb_e = load_workbook(io.BytesIO(excel_out.write(a_evil, snap([evil]), policy(), show_cash=False)))
+    cell = wb_e["Order_Review"].cell(row=2, column=5)
+    check("8: a product named «=…» stays text", (cell.value.startswith("="), cell.data_type), (True, "s"))
+    text_nocash = " ".join(str(c) for row in wb_e["Cash_Risk"].iter_rows(values_only=True) for c in row if c)
+    check("8: no cash figures for a recipient without cash rights",
+          ("1С пул" in text_nocash, "фақат директор ва молия" in text_nocash), (False, True))
+
+    # ---- reading the uploaded file
+    wbo = Workbook()
+    ws = wbo.active
+    ws.append(["Заказ поставщику"])
+    ws.append([])
+    ws.append(["№", "Артикул", "Наименование", "Кол-во", "Ед. изм.", "Цена", "Валюта", "Срок поставки", "Скидка"])
+    ws.append([1, "010-02810-10", "Fenix 8", "1 200", "шт", "450,50", "$", "15.01.2027", 5])
+    ws.append([2, "", "Без кода", 3, "шт", 10, "USD", None, None])
+    ws.append([3, "AB-1", "Bad qty", "много", "шт", 10, "USD", None, None])
+    ws.append([None, None, "Итого", 1203])
+    buf = io.BytesIO()
+    wbo.save(buf)
+    parsed = excel_in.parse(buf.getvalue(), "Заказ.xlsx")
+    first = parsed.lines[0]
+    check("headers found by name below a title (Russian)", (parsed.header_row, sorted(parsed.columns)),
+          (3, ["code", "currency", "discount", "line_id", "name", "price", "qty", "required_date", "unit"]))
+    check("values as written", (first.code, first.qty, first.price, first.currency, first.required_date, first.discount),
+          ("010-02810-10", 1200.0, 450.5, "USD", date(2027, 1, 15), 5.0))
+    check("totals row skipped; no code / bad quantity flagged", [(l.row_no, l.problems) for l in parsed.lines],
+          [(4, []), (5, ["UNKNOWN_SKU"]), (6, ["BAD_QTY"])])
+    ws2 = Workbook()
+    ws2.active.append(["Name", "Price"])
+    ws2.active.append(["x", 1])
+    b2 = io.BytesIO()
+    ws2.save(b2)
+    try:
+        excel_in.parse(b2.getvalue(), "x.xlsx")
+        got = "parsed"
+    except excel_in.OrderFileError as exc:
+        got = exc.code
+    check("no code / quantity column → refused, never guessed", got, "NO_HEADER")
+    check("numbers as written", [excel_in.parse_number(v) for v in ("1 200", "1,5", "1,200", "1.200,50", "x", None)],
+          [1200.0, 1.5, 1200.0, 1200.5, None, None])
+
+    # ---- mapping: never a guess
+    items_m = {"ABC-1": item("ABC-1", name="Garmin Fenix 8 Pro"), "ABC-2": item("ABC-2", name="Garmin Venu"),
+               "ABC-3": item("ABC-3", name="Garmin Venu")}
+    names = mapping.name_index(items_m)
+    m = lambda **kw: mapping.map_line(OrderLine(2, "1", kw.pop("code", "zz"), **kw), items_m,  # noqa: E731
+                                      {("S1", "SUP-9"): ("ABC-1", 6)}, names, ["S1"])
+    check("SAP code, any case", (m(code="abc-1").item_code, m(code="abc-1").how), ("ABC-1", "item_code"))
+    check("approved map with its unit factor", (m(code="sup-9", unit="box").item_code, m(code="sup-9").factor),
+          ("ABC-1", 6.0))
+    check("an exact unique name", m(code="?", name="Garmin Fenix 8 PRO").how, "name")
+    check("two items with that name → ambiguous", m(code="?", name="Garmin Venu").problem, "AMBIGUOUS_SKU")
+    check("a box without a factor → unknown unit", m(code="ABC-1", unit="box").problem, "UNKNOWN_UNIT")
+    check("nothing matches → unknown", m(code="??").problem, "UNKNOWN_SKU")
+
+    # ---- policy, flow, watch helpers
+    try:
+        pol.build({"service_levle": {}})
+        got = "accepted"
+    except ValueError:
+        got = "refused"
+    check("an unknown policy key is refused", got, "refused")
+    check("a partial policy keeps the other defaults", pol.build({"service_level": {"A": 0.99}}).service_level("B", False),
+          0.95)
+    lines_j = [{"required_date": "2027-01-01", "price": 10}]
+    check("steps: dated lines and a currency column skip their questions",
+          (flow.next_step(None, lines_j, True), flow.next_step("company", lines_j, True),
+           flow.next_step("company", [{"required_date": None, "price": 1}], False)),
+          ("supplier", "analyse", "date"))
+    check("typed dates", (flow.parse_typed_date("15.01.2027", today), flow.parse_typed_date("01.01.2020", today),
+                          flow.parse_typed_date("5.1", today)), (date(2027, 1, 15), None, date(2027, 1, 5)))
+    text = flow.summary_text(a1, show_cash=True)
+    check("summary: counts and amounts, Uzbek Cyrillic", ("ўзгартириш 1" in text and "$3,750" in text and
+                                                          "тасдиқ кутилмоқда" in text), True)
+    check("summary without cash rights says nothing of cash", "💵" in flow.summary_text(a_cash, show_cash=False), False)
+    t0 = now - timedelta(hours=1)
+    check("watch: only runs that haven't seen the newest push",
+          [r["id"] for r in watch.due_runs([{"id": 1, "last_checked_at": t0}, {"id": 2, "last_checked_at": now},
+                                            {"id": 3, "last_checked_at": None}], now)], [1, 3])
+    lines_rt = store.lines_from_json(store.lines_to_json(parsed.lines))
+    check("order lines survive the database round trip", lines_rt[0].required_date, date(2027, 1, 15))
+    check("REASONS cover every code the engine emits", all(
+        c in engine.REASONS for c in ("OK_AS_REQUESTED", "NEED_LOWER", "COVERED_BY_STOCK", "CASH_LIMIT",
+                                      "SHORTAGE_BEFORE_ARRIVAL", "MISSING_FX")), True)
+
+
 def main() -> int:
     """Run every check.
 
@@ -16245,6 +16603,7 @@ def main() -> int:
         test_garmin_manager,
         test_complaint_tickets,
         test_cheques,
+        test_aipro,
         test_fast_buttons,
         test_data_access,
         test_backup,

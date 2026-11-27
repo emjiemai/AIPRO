@@ -112,6 +112,20 @@ async def _complaint_status_loop() -> None:
             log.error("Complaint status check failed: {}", type(exc).__name__)
 
 
+async def _aipro_loop() -> None:
+    """Every 10 minutes: AIPRO's open analyses re-checked when SAP pushed newer data, the 08:30 digest, the nightly
+    snapshot prune (integrations/procurement/watch.py, 2026-11-24). Nothing while AIPRO_ENABLED is off."""
+    from integrations.common.timeutil import now_local
+    from integrations.procurement import watch
+
+    while True:
+        await asyncio.sleep(600)
+        try:
+            await watch.tick(now_local())
+        except Exception as exc:  # noqa: BLE001 — a missed round is retried in 10 minutes
+            log.error("AIPRO loop failed: {}", type(exc).__name__)
+
+
 async def _report_close_loop() -> None:
     """Every 5 minutes: from 22:00, close the day's unanswered report asks — minus KPI points, once (report_close.py);
     15:00–15:25 the lead tracker's questions (lead_tracker.tick); every 3 hours the lead index's crawl; 09:00 the discrepancy report."""
@@ -224,6 +238,7 @@ async def _startup() -> None:
     """Run the AI config check in the background so startup isn't delayed; start the complaint check."""
     app.state.ai_config_check = asyncio.create_task(_log_ai_config())
     app.state.complaint_loop = asyncio.create_task(_complaint_status_loop())
+    app.state.aipro_loop = asyncio.create_task(_aipro_loop())
     app.state.report_close_loop = asyncio.create_task(_report_close_loop())
     app.state.menus = asyncio.create_task(_set_menus())
     # PULSE ready before the Boss / the Garmin manager opens it: everyone, and the Garmin manager's team.

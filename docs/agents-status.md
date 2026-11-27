@@ -48,6 +48,10 @@ is started (A1 and A3 are measured automatically every Friday).
 
 - The owner documents of 04–07.11 (agents catalogue, AI phone operator, AIPRO procurement, OMAI warehouse; HARI = Шахзод's separate project, own Render Blueprint): order of work and the owner's decisions in `docs/plans/2026-11-09-new-specs-plan.md`.
 
+## Built, switched off (2026-11-24)
+
+- **AIPRO — procurement agent, stages 1–2** (`38-aipro.md`): `/xarid` Excel order → BUY / ADJUST / WAIT / DO NOT ORDER / HOLD workbook, the Director's approval recorded (no PO), open analyses re-checked after every SAP push. `AIPRO_ENABLED` (false). Waiting for: the owner's decision #4 (AIPRO as the exception to «never advise what to buy», who sees it); supplier lead times, MOQ, freight %, supplier-code map, verified deposits (until then conservative defaults, listed in the workbook). Stage 3 (draft POs in SAP, learning) waits for an SAP write path (decision #5).
+
 ## Added 2026-11-02
 
 - **SAP ↔ 1C ↔ Billz discrepancy report** for accounting, 09:00 + `/farqlar` (`31-reconcile.md`).

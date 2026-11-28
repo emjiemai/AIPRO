@@ -46,5 +46,9 @@ services:
         sync: false
       - key: AIPRO_DIGEST_ENABLED       # 08:30 items running short, to the Director
         sync: false
+      - key: OPENROUTER_API_KEY         # the AI (the same key HARI uses works); empty = keyword reading only
+        sync: false
+      - key: AIPRO_AI_MODEL
+        value: anthropic/claude-sonnet-5.5
       # 1C is not connected (the owner, 2026-11-28): no ONEC_* here, so the cash check is skipped and every workbook
       # says «cash not verified». To connect later: add ONEC_ODATA_URL / ONEC_LOGIN / ONEC_PASSWORD on aipro-api.

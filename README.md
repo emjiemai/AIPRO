@@ -47,6 +47,16 @@ Built to EMJIEM's «AIPRO AI Procurement Agent Build Specification» — details
 
 ## 2. Using it (Telegram)
 
+**Write in your own words — AIPRO is an AI agent, like HARI.** «Fenix 8 дан қанча қолди?», «010-02810-10 дан 30 та
+олсак бўладими?», «нималар тугаяпти?», «Garmin Distribution учун буюртма тайёрла», «нега 25 та?»,
+«тасдиқлайман» / «рад эт» (Director). The AI (`OPENROUTER_API_KEY`, the same key as HARI's works) picks the action;
+AIPRO's code computes every number; without a key common phrases still work by keywords. **It runs by itself:**
+every working morning at 08:30 it finds what must be bought and sends the Director ready proposals per supplier
+(Excel + ✅ / ❌), at most 5 a day, never the same supplier twice in a week; Monday 09:00 the results.
+If the bot can't reach mgmg-db it says so («SAP маълумотига уланмаган») instead of staying silent.
+
+The upload way still works:
+
 1. Open AIPRO's bot, send `/xarid`.
 2. Send the supplier's order as **.xlsx** (≤ 5 MB, no macros). Columns are found by name — at least a code
    («Артикул / SKU / Код») and a quantity («Количество / Qty / Миқдор»); price, currency, date, discount, terms optional.
@@ -107,13 +117,15 @@ decision moves.
 | `AIPRO_UPLOAD_ROLES` | empty | Roles besides the Director that may upload (comma-separated mgmg role slugs; `it` never) |
 | `AIPRO_CASH_ROLES` | `moliya` | Who besides the Director sees cash figures |
 | `AIPRO_DIGEST_ENABLED` | `false` | 08:30 items that run out before a new order could arrive → the Director |
+| `OPENROUTER_API_KEY` | not set | The AI that understands what people write (`AIPRO_AI_MODEL` anthropic/claude-sonnet-5.5, `AIPRO_AI_FALLBACK_MODELS`, `AIPRO_AI_DAILY_LIMIT` 500, providers that don't keep prompts). Empty = keywords only |
+| `AIPRO_AUTOPILOT` | `true` | 08:30 Mon–Sat: proposals per supplier to the Director (`AIPRO_AUTOPILOT_MAX_SUPPLIERS` 5); needs `AIPRO_ENABLED` |
 | `AIPRO_LEARNING_ENABLED` | `true` | 06:00 AIPRO's own daily sales copy + forecasts; Sunday backtest + proposals (also while AIPRO is off) |
-| `AIPRO_MEASURES_WEEKLY` | `false` | Monday 09:00 `/natija` to the Director, unasked |
+| `AIPRO_MEASURES_WEEKLY` | `true` | Monday 09:00 `/natija` to the Director, unasked |
 | `MGMG_READER_URL` | — | mgmg-db as `aipro_reader` |
 | `OMAI_READER_URL` | not set | OMAI's ageing facts (`scripts/omai_reader.sql`) — **not connected** |
 | `AIPRO_DRAFT_PO_ENABLED`, `SAP_SL_URL`, `SAP_SL_COMPANY`, `SAP_SL_USER`, `SAP_SL_PASSWORD` (`SAP_SL_VERIFY_TLS`, `SAP_PO_CURRENCY`) | off / not set | Draft POs in SAP via Service Layer — **not connected** (owner's decision #5). Without them the Director gets the PO file after ✅ |
 | `AIPRO_SHARED_RECORDS_ENABLED` | `false` | Facts for MIYA / CASH / PROFIT / STOCK in `aipro_outbox` (read via `scripts/agents_reader.sql`) — **not connected**, those agents don't exist yet |
-| `AIPRO_AI_ENABLED`, `OPENROUTER_API_KEY`, `AIPRO_AI_MODEL` | off / not set | The AI explanation under each summary — **not connected** (owner's decision #1) |
+| `AIPRO_AI_ENABLED` | `true` | With the key: the AI also adds a short explanation under each summary |
 | `ONEC_ODATA_URL` / `ONEC_LOGIN` / `ONEC_PASSWORD` | not set | 1C cash — not connected; empty = cash not verified |
 
 Policy values (lead times, MOQ / pack, freight %, service levels, shelf life…), the supplier-code map and verified
@@ -136,6 +148,7 @@ never the production token (its webhook belongs to aipro-api).
 
 | Date | Change |
 | --- | --- |
+| 2026-11-28 | **AIPRO is an AI agent that runs by itself** (the owner: «like HARI»). `agent.py`: any message in the person's own words → one allowed action (item status, check items, shortages, a supplier's order made by AIPRO, explain the last analysis, a knowledge question, approve / reject, results, rules…) — chosen by the AI (`llm.py`, HARI's way: OpenRouter, fallbacks, daily limit, no-data-collection providers) or by keywords without a key; names and quantities the AI didn't see in the message are dropped; the engine computes every number. `autopilot.py`: 08:30 Mon–Sat proposals per supplier to the Director. Never silent: no mgmg-db → «SAP маълумотига уланмаган». 220 checks; end to end on local Postgres with a stand-in AI. |
 | 2026-11-28 | **Analogues and SWOT.** Policy `analogues` (new item → approved similar item × factor): a new product without its own history takes the analogue's demand, flagged ANALOGUE_USED, confidence −0.15. Cash_Risk gets an evidence-linked SWOT: stock that avoided buying, single-supplier items, other suppliers' offers, transfers / substitutes, season ending (`season_end_index`), product replacement, lower-demand and disruption scenario effects. |
 | 2026-11-28 | **Data files, supplier comparison, pipeline, shared records.** `/manba` (`sources.py`): supplier quotes, freight, exchange rates, CRM pipeline from approved files — checked, summarised, saved on ✅; expired quotes never used. Other suppliers' offers clearly cheaper landed (≥ `alt_supplier_min_saving`) or arriving before a shortage are shown per line (ALT_SUPPLIER, Summary section). Freight options vs customer dates on Cash_Risk. The pipeline is its own scenario. Shared records for other agents (`shared.py`, `aipro_outbox`, `agents_reader.sql`) built, off. Whole service checked end to end on local Postgres (incl. a fake SAP: one draft, a second tap finds it). |
 | 2026-11-28 | **Built, not connected:** draft POs in SAP (`draft_po.py`: fresh re-check, every line inside the approval, one draft per approval, a retry finds the run's draft in SAP first — never a second; the PO file is sent after every ✅ meanwhile); 1C receivables / payables / advances by account group (`onec.position`, Cash_Risk — when 1C is connected); the knowledge base (`knowledge.py`, `/bilim`, versioned, reviewed, in-force dates; full-text search) and the AI explanation (`ai.py`: no customer refs, cash or people sent; dropped when it uses a number it wasn't given). |

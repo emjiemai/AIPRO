@@ -30,7 +30,11 @@ _TASKS: set[asyncio.Task] = set()
 
 NOT_EMPLOYEE = "Бу бот ЭМЖИЕМ ходимлари учун. Аввал OPS Manager Bot орқали рўйхатдан ўтинг."
 NOT_ALLOWED = "AIPRO фақат директор ва рухсат берилган ходимлар учун."
-SWITCHED_OFF = "AIPRO ҳозир ўчирилган."
+SWITCHED_OFF = ("AIPRO ҳозир ўчирилган (AIPRO_ENABLED). Директор буйруқлари ишлайди: /natija, /taklif, /qoida, "
+                "/bilim.")
+NOT_CONNECTED = ("⚠️ AIPRO ҳали SAP маълумотига уланмаган (MGMG_READER_URL ўрнатилмаган ёки ишламаяпти) — "
+                 "шунинг учун сизни ҳам, товарларни ҳам кўра олмайди. IT га айтинг.")
+FAILED = "❗ Хатолик юз берди — бироздан кейин қайта ёзинг."
 HELP = ("📦 <b>AIPRO — харид буюртмаси таҳлили</b>\n/xarid — етказиб берувчининг буюртмасини (Excel) юбориш\n"
         "/bekor — бекор қилиш\nМаълумот файли (таклиф, фрахт, курс, CRM): .xlsx ни /manba изоҳи билан юборинг\n"
         "Директор: /natija — натижалар, /taklif — AIPRO таклифлари, /qoida — қоидалар, /bilim — билимлар")
@@ -72,7 +76,12 @@ async def handle_update(update: dict[str, Any]) -> str:
         if (message.get("chat") or {}).get("type") != "private" or not (message.get("from") or {}).get("id"):
             return "ignored"
         chat = int(message["from"]["id"])
-        person = await mgmg.person(chat)
+        try:
+            person = await mgmg.person(chat)
+        except Exception as exc:  # noqa: BLE001 — never silent: the person is told why
+            log.error("mgmg-db not readable: {}", type(exc).__name__)
+            await _say(chat, NOT_CONNECTED)
+            return "not_connected"
         if person is not None and person.get("status") == "active":
             employee = {"telegram_user_id": chat, "role": person["role"], "status": person["status"]}
             done = await commands.handle_message(employee, message, run_id)  # the Director's, also while off
@@ -85,11 +94,19 @@ async def handle_update(update: dict[str, Any]) -> str:
         employee = {"telegram_user_id": chat, "role": person["role"], "status": person["status"]}
         outcome = await flow.handle_message(employee, message, run_id)
         if outcome is None:
-            await _say(chat, HELP)
-            return "help"
+            from aipro import agent
+
+            return await agent.handle(employee, message, run_id)  # own words → an action (AI, else keywords)
         return outcome
     except Exception as exc:  # noqa: BLE001 — Telegram gets its 200 anyway; the log keeps the type only
         log.error("Update failed: {}", type(exc).__name__)
+        chat_id = ((update.get("message") or {}).get("from") or {}).get("id") or (
+            (update.get("callback_query") or {}).get("from") or {}).get("id")
+        if chat_id:
+            try:
+                await _say(int(chat_id), FAILED)
+            except Exception:  # noqa: BLE001
+                pass
         return "failed"
 
 

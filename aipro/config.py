@@ -48,7 +48,7 @@ class Settings(BaseSettings):
     # what mgmg-db already gives AIPRO; runs while AIPRO is switched off too, so history builds up.
     aipro_learning_enabled: bool = True
     # Monday 09:00 business results (measures.py) to the Director, unasked.
-    aipro_measures_weekly: bool = False
+    aipro_measures_weekly: bool = True
     # Shared records for MIYA / CASH / PROFIT / STOCK (shared.py) — NOT CONNECTED: those agents don't exist yet.
     aipro_shared_records_enabled: bool = False
 
@@ -62,10 +62,20 @@ class Settings(BaseSettings):
     sap_sl_verify_tls: bool = True
     sap_po_currency: str = "USD"
 
-    # The AI explanation (ai.py) — NOT CONNECTED: the owner's decision #1 (personal data / sending data to an AI).
-    aipro_ai_enabled: bool = False
+    # The AI (llm.py) — like HARI: OpenRouter, one model + fallbacks, a daily limit, providers that don't keep or
+    # train on prompts. On as soon as OPENROUTER_API_KEY is set (the same key HARI uses works). It understands what
+    # people write (agent.py) and explains; it never computes a figure. Without a key AIPRO reads keywords instead.
+    aipro_ai_enabled: bool = True
     openrouter_api_key: SecretStr = SecretStr("")
-    aipro_ai_model: str = ""
+    aipro_ai_model: str = "anthropic/claude-sonnet-5.5"
+    aipro_ai_fallback_models: str = "google/gemini-3.8-flash,google/gemini-3.7-flash"
+    aipro_ai_daily_limit: int = 500
+    aipro_ai_timeout_seconds: float = 45.0
+    aipro_ai_deny_data_collection: bool = True
+    # Autopilot (autopilot.py): every working morning AIPRO finds what must be bought and sends the Director ready
+    # proposals per supplier, at most this many a day. Runs only while AIPRO_ENABLED is on.
+    aipro_autopilot: bool = True
+    aipro_autopilot_max_suppliers: int = 5
 
     # 1C «Бухгалтерия для Узбекистана» on Clobus, OData, read-only — the cash position.
     onec_odata_url: str = ""

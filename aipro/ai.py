@@ -18,7 +18,6 @@ from typing import Any
 
 import httpx
 
-from aipro.config import settings
 from aipro.log import setup_logging
 
 log = setup_logging("aipro-ai")
@@ -30,7 +29,9 @@ SYSTEM = ("You explain a procurement analysis to a company director. Write 3 to 
 
 
 def enabled() -> bool:
-    return bool(settings.aipro_ai_enabled and settings.openrouter_api_key.get_secret_value() and settings.aipro_ai_model)
+    from aipro import llm
+
+    return llm.available()
 
 
 def facts(a: Any) -> dict[str, Any]:
@@ -76,13 +77,11 @@ async def explain(a: Any, transport: httpx.AsyncBaseTransport | None = None) -> 
     except Exception:  # noqa: BLE001 — explanations work without the knowledge base
         passages = []
     given = json.dumps({"facts": data, "knowledge": passages}, ensure_ascii=False, default=str)
+    from aipro import llm
+
     try:
-        async with httpx.AsyncClient(timeout=60.0, transport=transport) as client:
-            r = await client.post(URL, headers={"Authorization": f"Bearer {settings.openrouter_api_key.get_secret_value()}"},
-                                  json={"model": settings.aipro_ai_model, "temperature": 0,
-                                        "messages": [{"role": "system", "content": SYSTEM},
-                                                     {"role": "user", "content": given}]})
-        answer = (r.json()["choices"][0]["message"]["content"] or "").strip()
+        answer, _model = await llm.complete(SYSTEM, given, as_json=False, max_tokens=600, temperature=0.2,
+                                            transport=transport)
     except Exception as exc:  # noqa: BLE001
         log.warning("AI explanation failed: {}", type(exc).__name__)
         return None

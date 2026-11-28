@@ -55,7 +55,7 @@ def digest_text(rows: list[ItemPlan], snap: Snapshot) -> str:
     for p in rows:
         name = snap.items[p.item_code].name
         lines.append(f"• {escape(p.item_code)} — {escape(name[:50])}: {p.shortage_date:%d.%m} дан етмайди "
-                     f"({p.shortfall_before_arrival:g} дона), йўлда {p.I:g}")
+                     f"(~{p.shortfall_before_arrival:.0f} дона), йўлда {p.I:.0f}")
     lines.append("Тўлиқ таҳлил: етказиб берувчининг буюртмасини /xarid билан юборинг.")
     return "\n".join(lines)
 
@@ -175,6 +175,10 @@ async def tick(now: datetime) -> dict[str, Any]:
         log.error("AIPRO learning round failed: {}", type(exc).__name__)
     if not settings.aipro_enabled:
         return out
+    if settings.aipro_autopilot and now.weekday() < 6 and ((now.hour, now.minute) >= (8, 30)) and now.hour < 11:
+        from aipro import autopilot
+
+        out["autopilot"] = await _once("aipro_autopilot", lambda: autopilot.morning(now, run_id), run_id)
     try:
         out["recheck"] = await recheck(run_id)
     except Exception as exc:  # noqa: BLE001

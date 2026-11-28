@@ -1115,6 +1115,112 @@ def test_analogues_swot() -> None:
     check_true("the SWOT is on Cash_Risk", "SWOT (ҳар бири далил билан)" in text)
 
 
+def test_agent() -> None:
+    """2026-11-28: AIPRO as an AI agent like HARI — own words → an action (AI, else keywords), the AI never invents a
+    name or a number, never silent when mgmg-db isn't connected; the autopilot's daily supplier proposals."""
+    print("AIPRO — AI agent, autopilot")
+    import asyncio
+    import uuid
+    from datetime import datetime, timedelta, timezone
+
+    from aipro import agent, autopilot, llm
+    from aipro import app as api
+    from aipro import policy as pol
+    from aipro.config import DIRECTOR_ROLE
+    from aipro.mapping import name_index
+    from aipro.models import Item, OpenLine, Snapshot, SourceInfo
+
+    d, u = DIRECTOR_ROLE, "moliya"
+    cases = [("Fenix 8 дан қанча қолди? 010-02810-10", u, "item_status"),
+             ("010-02810-10 дан 30 та олсак бўладими", u, "check_items"),
+             ("нималар тугаяпти?", u, "shortages"),
+             ("Garmin Distribution учун буюртма тайёрла", u, "supplier_plan"),
+             ("тасдиқлайман", d, "approve_last"), ("тасдиқлайман", u, "help"),
+             ("рад этинг", d, "reject_last"), ("натижалар", d, "results"), ("нега 25 та?", u, "explain_last"),
+             ("бекор", u, "cancel"), ("салом", u, "help")]
+    check("without AI the keywords still understand the common requests",
+          [agent.fallback_route(t, r)[0] for t, r, _a in cases], [a for _t, _r, a in cases])
+    check("…with the quantity and the supplier as written",
+          (agent.fallback_route("010-02810-10 дан 30 та олсак", u)[1]["items"],
+           agent.fallback_route("Garmin Distribution учун буюртма тайёрла", u)[1]["supplier"]),
+          ([{"item": "010-02810-10", "qty": 30.0}], "Garmin Distribution"))
+    check("only the Director's actions for the Director", ("approve_last" in agent.allowed_actions(d),
+                                                         "approve_last" in agent.allowed_actions(u)), (True, False))
+    msg = "Fenix 8 дан 30 та олсак, Garmin Distribution дан"
+    check("the AI's names and quantities are kept only when the person wrote them",
+          agent.clean_args("check_items", {"items": [{"item": "Fenix 8", "qty": 30}, {"item": "Venu 3", "qty": 5},
+                                                     {"item": "Fenix 8", "qty": 300}],
+                                           "supplier": "Garmin Distribution"}, msg),
+          {"items": [{"item": "Fenix 8", "qty": 30.0}], "supplier": "Garmin Distribution"})
+
+    async def fake(system, user, *, as_json, **kw):
+        return {"action": "supplier_plan", "args": {"supplier": "Asia Watches"}}, "m"
+
+    real = llm.complete
+    llm.complete = fake
+    try:
+        check("the AI's reading is used when it is allowed and its names are in the message",
+              asyncio.run(agent.route("Asia Watches га буюртма керакми", u)), ("supplier_plan",
+                                                                               {"supplier": "Asia Watches"}, "ai"))
+
+        async def fake_bad(system, user, *, as_json, **kw):
+            return {"action": "approve_last", "args": {}}, "m"
+
+        llm.complete = fake_bad
+        check("an action the person may not use is never taken (keywords instead)",
+              asyncio.run(agent.route("тасдиқлайман", u))[0], "help")
+    finally:
+        llm.complete = real
+    check("no key → keywords, nothing sent", (llm.available(), asyncio.run(agent.route("нималар тугаяпти", u))[2]),
+          (False, "keywords"))
+
+    today = date(2026, 11, 28)
+    now = datetime(2026, 11, 28, 9, tzinfo=timezone.utc)
+    srcs = {n: SourceInfo(n, now) for n in ("sap_stock", "sap_po", "sap_so", "sap_sales", "sap_products")}
+
+    def it(code, name, on_hand, sold, sups):
+        return Item(code, name=name, on_hand=on_hand, sold_90d=sold, sales_value_90d=sold * 100, in_stock_days_90d=90,
+                    weekly_sales=[sold / 13] * 12, last_price=100, suppliers=set(sups))
+
+    items = {"A": it("A", "Garmin Fenix 8 Pro", 1, 90, {"V1"}), "B": it("B", "Garmin Venu 3", 2, 60, {"V1", "V2"}),
+             "C": it("C", "Garmin Instinct", 500, 9, {"V2"}), "D": it("D", "Tanita scale", 0, 30, {"V2"}),
+             "E": it("E", "Garmin Venu 3S", 9, 9, {"V2"})}
+    snap = Snapshot("s", now, today, items, [], [OpenLine(1, 0, "A", 2, today + timedelta(days=3), "C1")], srcs,
+                    suppliers={"V1": "Garmin Distribution", "V2": "Asia Watches"})
+    snap.names = name_index(items)
+    check("items by code, by unique name, by words; several → asked which",
+          (agent.find_items("a", snap), agent.find_items("garmin fenix 8 pro", snap), agent.find_items("instinct", snap),
+           agent.find_items("venu", snap), agent.find_items("nokia", snap)),
+          ((["A"], []), (["A"], []), (["C"], []), ([], ["B", "E"]), ([], [])))
+    check_true("item status in plain words", "омборда 1" in agent.status_text("A", snap, pol.build({})))
+    needs = autopilot.supplier_needs(snap, pol.build({}))
+    check("autopilot: needy items grouped by supplier (each item once), soonest shortage first; covered items out",
+          [(g["card"], g["items"]) for g in needs], [("V2", ["D"]), ("V1", ["A", "B"])])
+    check("…its order lines at the rounded need", [(l.code, l.qty > 0) for l in
+                                                   autopilot.lines_for(snap, pol.build({}), ["A", "D"], "V1")],
+          [("A", True), ("D", True)])
+    check("blocked and phase-out items are never proposed",
+          [g["items"] for g in autopilot.supplier_needs(snap, pol.build({"blocked_items": ["A"],
+                                                                         "phase_out_items": ["D"]}))],
+          [["B"]])
+
+    said: list = []
+
+    async def fake_say(chat, text):
+        said.append(text)
+
+    real_say = api._say
+    api._say = fake_say
+    try:
+        out = asyncio.run(api.handle_update({"message": {"chat": {"type": "private", "id": 7}, "from": {"id": 7},
+                                                         "text": "салом"}}))
+        check("mgmg-db not connected → the person is told, never silence", (out, said[-1]), ("not_connected",
+                                                                                           api.NOT_CONNECTED))
+    finally:
+        api._say = real_say
+    _ = uuid
+
+
 def main() -> int:
     test_aipro()
     test_service()
@@ -1125,6 +1231,7 @@ def main() -> int:
     test_not_connected()
     test_files_suppliers_shared()
     test_analogues_swot()
+    test_agent()
     if FAILURES:
         print(f"\n{len(FAILURES)} check(s) FAILED:")
         for label in FAILURES:

@@ -19,7 +19,7 @@ Built to EMJIEM's «AIPRO AI Procurement Agent Build Specification» — details
  SAP gateway PC ──push every 30 min──▶ mgmg-api ──▶ mgmg-db ◀──read-only (aipro_reader)──┐
                                                                                          │
  Director ◀──▶ AIPRO's own Telegram bot ◀──webhook──▶ aipro-api ──▶ aipro-db (own tables)
-                                                         └──▶ 1C OData (cash, GET only)
+                                                         └ ─▶ 1C OData (cash, GET only — not connected)
 ```
 
 - **Own service, own bot, own database** (since 2026-11-28; before that it lived inside mgmg-agents' OPS Manager
@@ -29,7 +29,9 @@ Built to EMJIEM's «AIPRO AI Procurement Agent Build Specification» — details
   The gateway PC keeps pushing to mgmg-api only — one push, one copy of SAP.
 - **Who may use it is read from mgmg-db too:** the people registered in OPS Manager Bot (Telegram id, role, status —
   nothing else). The Director always; other roles only in `AIPRO_UPLOAD_ROLES`; never `it`.
-- **Cash** is 1C's class-5000 balance (cash desks + bank), read directly; unreadable = «cash not verified».
+- **Cash** would be 1C's class-5000 balance (cash desks + bank), read directly. **Not connected** (the owner,
+  2026-11-28): no `ONEC_*` settings, so the cash check is skipped and the workbook says «cash not verified»
+  (lines are not held for it — policy `cash_required` is false). Connect later by adding the three settings.
 
 | Code | What |
 | --- | --- |
@@ -62,8 +64,8 @@ decision moves.
 1. **A bot:** @BotFather → `/newbot` → keep the token.
 2. **Render:** New → **Blueprint** → `emjiemai/AIPRO`. It creates `aipro-db` and `aipro-api` and asks for:
    `AIPRO_TELEGRAM_BOT_TOKEN` (step 1), `MGMG_READER_URL` (step 3 — leave empty for now), `AIPRO_ENABLED` (`false`),
-   `AIPRO_UPLOAD_ROLES` (empty), `AIPRO_CASH_ROLES` (`moliya`), `AIPRO_DIGEST_ENABLED` (`false`), `ONEC_LOGIN`,
-   `ONEC_PASSWORD` (the same read-only OData user as mgmg-shared). `AIPRO_WEBHOOK_SECRET` is generated.
+   `AIPRO_UPLOAD_ROLES` (empty), `AIPRO_CASH_ROLES` (`moliya`), `AIPRO_DIGEST_ENABLED` (`false`).
+   `AIPRO_WEBHOOK_SECRET` is generated. 1C is not asked for (not connected).
 3. **The read-only door on mgmg-db:** Render → mgmg-db → Connect → External Database URL, then
    ```
    psql "<mgmg-db External Database URL>"
@@ -87,7 +89,7 @@ decision moves.
 | `AIPRO_CASH_ROLES` | `moliya` | Who besides the Director sees cash figures |
 | `AIPRO_DIGEST_ENABLED` | `false` | 08:30 items that run out before a new order could arrive → the Director |
 | `MGMG_READER_URL` | — | mgmg-db as `aipro_reader` |
-| `ONEC_ODATA_URL` / `ONEC_LOGIN` / `ONEC_PASSWORD` | Clobus URL | 1C cash; empty = cash not verified |
+| `ONEC_ODATA_URL` / `ONEC_LOGIN` / `ONEC_PASSWORD` | not set | 1C cash — not connected; empty = cash not verified |
 
 Policy values (lead times, MOQ / pack, freight %, service levels, shelf life…), the supplier-code map and verified
 customer deposits are rows in aipro-db: `aipro_policy` (one JSON per version, newest wins; `policy.py` DEFAULTS
@@ -109,5 +111,6 @@ never the production token (its webhook belongs to aipro-api).
 
 | Date | Change |
 | --- | --- |
+| 2026-11-28 | **1C not connected** (the owner): `ONEC_*` taken out of render.yaml; the cash check is skipped («cash not verified» in the workbook). The 1C code stays for later. |
 | 2026-11-28 | **AIPRO is its own service** (the owner): moved out of mgmg-agents (`integrations/procurement/`) into this repo — own Telegram bot, own Render service `aipro-api` and database `aipro-db`; SAP data and people read from mgmg-db as `aipro_reader` (`aipro_feed` functions, read-only, like OMAI's `omai_reader`); 1C cash read directly. Engine, workbook and approval rules unchanged (91 checks carried over, 21 new for the service: reader functions, supplier ranking, 1C cash, who may use the bot, webhook secret). Checked end to end on a local Postgres: the reader can't read or write any mgmg table, a whole `/xarid` conversation to an approval, no second approval. |
 | 2026-11-24 | AIPRO stages 1–2 built inside mgmg-agents, switched off (spec 38). |

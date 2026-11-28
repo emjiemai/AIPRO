@@ -46,9 +46,5 @@ services:
         sync: false
       - key: AIPRO_DIGEST_ENABLED       # 08:30 items running short, to the Director
         sync: false
-      - key: ONEC_ODATA_URL
-        value: https://clobus.uz/a/acc313/61458/odata/standard.odata/
-      - key: ONEC_LOGIN                 # the same read-only OData user as in mgmg-shared
-        sync: false
-      - key: ONEC_PASSWORD
-        sync: false
+      # 1C is not connected (the owner, 2026-11-28): no ONEC_* here, so the cash check is skipped and every workbook
+      # says «cash not verified». To connect later: add ONEC_ODATA_URL / ONEC_LOGIN / ONEC_PASSWORD on aipro-api.

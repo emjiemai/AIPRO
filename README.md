@@ -19,7 +19,7 @@ Built to EMJIEM's «AIPRO AI Procurement Agent Build Specification» — details
  SAP gateway PC ──push every 30 min──▶ mgmg-api ──▶ mgmg-db ◀──read-only (aipro_reader)──┐
                                                                                          │
  Director ◀──▶ AIPRO's own Telegram bot ◀──webhook──▶ aipro-api ──▶ aipro-db (own tables)
-                                                         └ ─▶ 1C OData (cash, GET only — not connected)
+                                                         └──▶ 1C OData (cash, GET only — not connected)
 ```
 
 - **Own service, own bot, own database** (since 2026-11-28; before that it lived inside mgmg-agents' OPS Manager

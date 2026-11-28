@@ -62,6 +62,9 @@ future draft PO must pass: another item, a larger quantity, a higher price or ot
 | Suppliers, last receipt | `po_open` + `stock_moves` receipts | |
 | Supplier invoices due | SAP `ap_open` | USD, overdue = today |
 | Cash | 1C class-5000 balances (`onec.cash`, 40 s) | so'm; unreadable = «cash not verified» (or HOLD with `cash_required`) |
+| Customer debt | SAP open invoices (`ar_open`, AR-aging push) | per currency, never summed across; firm orders from customers overdue > `ar_overdue_days` → CUSTOMER_OVERDUE (flag only); never cash |
+| Overdue supplier invoices | SAP `ap_open` past `DocDueDate` | Cash_Risk |
+| Warehouse ledger (off) | OMAI's weekly ageing (`omai_reader.sql`, `OMAI_READER_URL`) | own expired / damaged / quarantined units off S (OMAI_UNUSABLE); OMAI's aged / dead value |
 | Customer deposits | `aipro_deposits` (finance enters, verified + cleared) | never inferred from SAP or expected receipts |
 
 Freshness (policy `max_age_hours`): critical sources (SAP stock, PO, SO, sales, products) stale or cut at the gateway's

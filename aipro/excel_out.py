@@ -116,6 +116,8 @@ def order_total(a: Analysis) -> float:
 
 
 def _aged(item, snap: Snapshot, policy: Policy) -> tuple[float, float]:
+    if item.omai_aged_value is not None:  # OMAI counted the lots: its figures, not the receipt-date estimate
+        return item.omai_aged_value, item.omai_dead_value or 0.0
     value = item.on_hand * (item.avg_price or 0)
     if item.last_receipt is None:
         return 0.0, 0.0
@@ -142,7 +144,9 @@ def stock_rows(a: Analysis, snap: Snapshot, policy: Policy) -> list[list[Any]]:
             "; ".join(f"{d:%d.%m.%Y}: {q:g}" for d, q in inbound) or "—", _r(p.uncertain_inbound), p.lead_days,
             p.lead_source, _r(p.rate, 4), _r(p.rate * 7, 2), _r(p.days_cover, 0), _r(turnover, 1),
             p.shortage_date, _r(p.shortfall_before_arrival), _r(p.raw_need), item.last_receipt,
-            whs_text(item, snap), moves_text(p, snap), expedite_text(p), subs_text(p), ", ".join(p.notes),
+            whs_text(item, snap), moves_text(p, snap), expedite_text(p), subs_text(p),
+            _r(item.omai_unusable) if item.omai_aged_value is not None else NA, ", ".join(item.omai_flags) or "—",
+            ", ".join(p.notes),
         ])
     return rows
 
@@ -182,6 +186,22 @@ def before_buying(a: Analysis, snap: Snapshot) -> list[tuple[str, str]]:
             if text != "—":
                 out.append((r.item_code, f"{label}: {text}"))
     return out
+
+
+def _money(by_cur: dict[str, float]) -> str:
+    return "; ".join(f"{v:,.2f} {k}" for k, v in sorted(by_cur.items())) or "0"
+
+
+def debt_rows(a: Analysis, snap: Snapshot, policy: Policy) -> list[list[Any]]:
+    """Customers with firm orders for the uploaded items and their SAP debt (each currency apart)."""
+    cards = sorted({l.card_code for r in a.results if r.item_code for l in snap.so_lines
+                    if l.item_code == r.item_code and l.qty > 0 and l.card_code in snap.ar})
+    rows = []
+    for c in cards:
+        d = snap.ar[c]
+        rows.append([f"{c} {d.get('name', '')}".strip(), d.get("max_days", 0), _money(d.get("overdue") or {}),
+                     _money(d.get("total") or {})])
+    return rows
 
 
 def write(a: Analysis, snap: Snapshot, policy: Policy, *, show_cash: bool, history: list[str] | None = None,
@@ -320,8 +340,9 @@ def write(a: Analysis, snap: Snapshot, policy: Policy, *, show_cash: bool, histo
                 "SS (хавфсизлик)", "I (йўлда, муддат ичида)", "Йўлдаги товар саналари", "Ноаниқ йўлдаги",
                 "Етказиш кунлари", "Етказиш манбаи", "Кунлик сотув", "Ҳафталик сотув", "Қопланиш кунлари",
                 "Айланиш (йилига)", "Тугаш санаси", "Келгунча тақчиллик", "Эҳтиёж", "Охирги кирим",
-                "Омборлар бўйича (яроқли)", "Кўчириш таклифи", "Тезлаштириш (очиқ PO)", "Ўрнини босувчи", "Изоҳлар"],
-           stock_rows(a, snap, policy), widths=[16, 34, 5, 5, 7] + [11] * 21 + [30, 36, 36, 30, 40],
+                "Омборлар бўйича (яроқли)", "Кўчириш таклифи", "Тезлаштириш (очиқ PO)", "Ўрнини босувчи",
+                "OMAI: яроқсиз", "OMAI белгилари", "Изоҳлар"],
+           stock_rows(a, snap, policy), widths=[16, 34, 5, 5, 7] + [11] * 21 + [30, 36, 36, 30, 11, 24, 40],
            formats={9: MONEY, 10: MONEY, 23: DATE, 26: DATE})
 
     # ---------------------------------------------------------------- Cash_Risk
@@ -354,6 +375,20 @@ def write(a: Analysis, snap: Snapshot, policy: Policy, *, show_cash: bool, histo
             pay_rows.append([p.day, p.what, p.line_row, round(p.usd, 2), round(running, 2), _r(headroom)])
         row = _table(ws, ["Сана", "Тўлов", "Қатор №", "USD", "Жами (сават)", "Қолган пул (SAP тўловлари билан)"],
                      pay_rows, start_row=row + 1, formats={1: DATE, 4: MONEY, 5: MONEY, 6: MONEY})
+        row += 1
+        ws.cell(row=row, column=1, value="Етказиб берувчилар: муддати ўтган тўловлар (SAP, USD)").font = Font(bold=True)
+        ws.cell(row=row, column=2, value=round(snap.ap_overdue_usd, 2))
+        credit = policy.get("supplier_credit_usd")
+        if credit:
+            row += 1
+            ws.cell(row=row, column=1, value="Етказиб берувчи кредити (сиёсат, USD)")
+            ws.cell(row=row, column=2, value="; ".join(f"{k}: {v:,.0f}" for k, v in sorted(credit.items())))
+        debt = debt_rows(a, snap, policy)
+        row += 2
+        ws.cell(row=row, column=1, value="Мижозлар қарзи (SAP) — буюртмаси бор мижозлар; пул деб ҳисобланмайди"
+                ).font = Font(bold=True)
+        row = _table(ws, ["Мижоз", "Энг узоқ муддати ўтган (кун)", "Муддати ўтган", "Жами қарз"], debt,
+                     start_row=row + 1)
         row += 1
         ws.cell(row=row, column=1, value="Мижоз аванслари (тасдиқланган)").font = Font(bold=True)
         used = sorted({r.line.ref for r in a.results if r.line.ref})

@@ -94,6 +94,13 @@ async def receipts() -> list[dict[str, Any]]:
     return await _rows("SELECT item_code, card_code, card_name, last FROM aipro_feed.receipts()")
 
 
+async def ar_open() -> tuple[list[dict[str, Any]], datetime | None]:
+    """Open customer invoices (SAP, the AR-aging push): customer, currency, days overdue, balance."""
+    rows = await _rows("SELECT card_code, card_name, currency, days_overdue, balance, captured_at "
+                       "FROM aipro_feed.ar_open()")
+    return rows, max((r["captured_at"] for r in rows), default=None)
+
+
 # ------------------------------------------------------------------------------------------------ suppliers
 
 def rank_suppliers(codes: list[str], receipt_rows: list[dict[str, Any]], po_rows: list[dict[str, Any]],

@@ -82,6 +82,16 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
     GROUP BY m.item_code, m.card_code
 $$;
 
+-- Open customer invoices (the AR-aging push): who owes, how long overdue, in which currency. For the «AR AP and
+-- credit» check: a firm order from a customer with long-overdue debt is flagged; customer debt is never counted as cash.
+CREATE OR REPLACE FUNCTION aipro_feed.ar_open()
+RETURNS TABLE (card_code text, card_name text, currency text, days_overdue integer, balance numeric,
+               captured_at timestamptz)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp AS $$
+    SELECT a.card_code, a.card_name, a.currency, a.days_overdue, a.balance_due_tiyin / 100.0, a.captured_at
+    FROM v_ar_aging_latest a WHERE a.balance_due_tiyin > 0
+$$;
+
 -- Who is who in OPS Manager Bot: Telegram id, role, status. No names, phones or anything else.
 CREATE OR REPLACE FUNCTION aipro_feed.people()
 RETURNS TABLE (telegram_user_id bigint, role text, status text)
@@ -91,10 +101,10 @@ $$;
 
 REVOKE ALL ON FUNCTION aipro_feed.sap_latest(text), aipro_feed.sap_latest_push(), aipro_feed.push_audit(),
                        aipro_feed.stock_history(date, date), aipro_feed.stock_history_last(), aipro_feed.receipts(),
-                       aipro_feed.people() FROM PUBLIC;
+                       aipro_feed.people(), aipro_feed.ar_open() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION aipro_feed.sap_latest(text), aipro_feed.sap_latest_push(), aipro_feed.push_audit(),
                           aipro_feed.stock_history(date, date), aipro_feed.stock_history_last(), aipro_feed.receipts(),
-                          aipro_feed.people() TO aipro_reader;
+                          aipro_feed.people(), aipro_feed.ar_open() TO aipro_reader;
 
 -- Check (counts only):
 SELECT (SELECT count(*) FROM aipro_feed.sap_latest('stock_items')) AS stock_rows,

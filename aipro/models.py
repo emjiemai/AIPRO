@@ -62,6 +62,12 @@ class Item:
     suppliers: set[str] = field(default_factory=set)  # SAP CardCodes that delivered or have it on order
     abc: str = ""  # set from the WHOLE item list when the snapshot is built, so a stored subset keeps it
     by_whs: dict[str, float] = field(default_factory=dict)  # usable stock per warehouse code (faulty ones out)
+    # OMAI's warehouse ledger (when connected): own units SAP shows as usable but OMAI found expired / damaged /
+    # quarantined — taken off the stock; and OMAI's aged / dead value and flags.
+    omai_unusable: float = 0.0
+    omai_aged_value: float | None = None
+    omai_dead_value: float | None = None
+    omai_flags: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -108,6 +114,9 @@ class Snapshot:
     names: dict[str, str] = field(default_factory=dict)  # name key → item code (unique names only)
     suppliers: dict[str, str] = field(default_factory=dict)  # CardCode → CardName
     whs_names: dict[str, str] = field(default_factory=dict)  # WhsCode → name
+    # Customer debt (SAP open invoices): CardCode → {name, max_days, overdue: {cur: amt}, total: {cur: amt}}.
+    ar: dict[str, dict[str, Any]] = field(default_factory=dict)
+    ap_overdue_usd: float = 0.0  # supplier invoices already past due (SAP), USD
 
 
 @dataclass

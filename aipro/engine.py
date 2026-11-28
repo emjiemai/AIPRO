@@ -79,6 +79,8 @@ REASONS: dict[str, str] = {
     "TRANSFER_POSSIBLE": "Бошқа омбордан кўчириш мумкин (харид қилишдан олдин)",
     "EXPEDITE_PO": "Очиқ буюртмани тезлаштиришни етказиб берувчидан сўраш",
     "SUBSTITUTE_AVAILABLE": "Ўрнини босувчи товар бор (сиёсатда тасдиқланган)",
+    "CUSTOMER_OVERDUE": "Мижоз буюртмаси бор, лекин мижознинг муддати ўтган қарзи бор",
+    "OMAI_UNUSABLE": "OMAI: омбордаги бир қисми яроқсиз (муддати ўтган / шикастланган) — ҳисобга олинмади",
 }
 
 
@@ -163,7 +165,9 @@ def plan_item(item: Item, snap: Snapshot, policy: Policy, abc: str, *, target: d
             firm[due] = firm.get(due, 0.0) + so.qty
         else:
             reserved_beyond += so.qty
-    S = max(item.on_hand - reserved_beyond, 0.0)
+    S = max(item.on_hand - item.omai_unusable - reserved_beyond, 0.0)
+    if item.omai_unusable > 0:
+        notes.append("OMAI_UNUSABLE")
 
     # Inbound by date.
     grace = int(policy.get("overdue_po_grace_days"))
@@ -583,6 +587,7 @@ def analyse(lines: list[OrderLine], mappings: dict[int, Mapping], snap: Snapshot
             allocated[r.item_code] = allocated.get(r.item_code, 0.0) + (r.qty or 0)
         results.append(r)
 
+    flag_overdue_customers(results, snap, policy)
     exceptions: list[str] = []
     if hard:
         exceptions.append("STALE_DATA: " + ", ".join(hard))
@@ -619,6 +624,29 @@ def analyse(lines: list[OrderLine], mappings: dict[int, Mapping], snap: Snapshot
             for s in scenarios(policy)[1:]
         ]
     return analysis
+
+
+def overdue_customers(item_code: str, snap: Snapshot, policy: Policy) -> list[str]:
+    """CardCodes with a firm order for this item and debt overdue past ``ar_overdue_days``. Pure."""
+    limit = int(policy.get("ar_overdue_days"))
+    _po, so_of = _by_item(snap)
+    out = {l.card_code for l in so_of.get(item_code, [])
+           if l.qty > 0 and l.card_code and (snap.ar.get(l.card_code) or {}).get("max_days", 0) > limit}
+    return sorted(out)
+
+
+def flag_overdue_customers(results: list[LineResult], snap: Snapshot, policy: Policy) -> None:
+    """Marks lines whose firm demand comes from customers with long-overdue debt (spec «AR AP and credit»)."""
+    if not snap.ar:
+        return
+    for r in results:
+        if r.item_code and r.plan is not None and r.plan.F > 0:
+            late = overdue_customers(r.item_code, snap, policy)
+            if late:
+                if "CUSTOMER_OVERDUE" not in r.reasons:
+                    r.reasons.append("CUSTOMER_OVERDUE")
+                r.evidence["overdue_customers"] = late
+                r.confidence = round(max(r.confidence - 0.05, 0.05), 2)
 
 
 def additional_items(snap: Snapshot, policy: Policy, abc: dict[str, str], supplier_codes: list[str],

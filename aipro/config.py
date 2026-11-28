@@ -24,6 +24,10 @@ class Settings(BaseSettings):
     # mgmg-db, read-only, as aipro_reader (scripts/mgmg_reader.sql): SAP data and who is who. Nothing else.
     mgmg_reader_url: SecretStr = SecretStr("")
 
+    # OMAI's database, read-only, as aipro_omai_reader (scripts/omai_reader.sql): its weekly ageing facts for AIPRO.
+    # Empty = not connected: SAP's stock is used as it is.
+    omai_reader_url: SecretStr = SecretStr("")
+
     # AIPRO's own Telegram bot (@BotFather) — never a company bot of mgmg-agents.
     aipro_telegram_bot_token: SecretStr = SecretStr("")
     # Telegram's webhook calls /telegram/webhook/<this>; also sent back as X-Telegram-Bot-Api-Secret-Token.

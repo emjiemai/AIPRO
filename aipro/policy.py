@@ -31,7 +31,7 @@ DEFAULTS: dict[str, Any] = {
     "overdue_po_grace_days": 14,  # an open PO line this many days past its date no longer counts as inbound
     # Data freshness (hours). A stale critical source → HOLD.
     "max_age_hours": {"sap_stock": 6, "sap_po": 6, "sap_so": 6, "sap_sales": 30, "sap_products": 30,
-                      "stock_history": 50, "cash": 48},
+                      "stock_history": 50, "cash": 48, "sap_ar": 30, "omai_ageing": 192},
     "critical_sources": ["sap_stock", "sap_po", "sap_so", "sap_sales", "sap_products"],
     "min_history_days": 14,  # fewer in-stock days → the rate is labelled low-confidence
     # Coverage limits.
@@ -59,6 +59,9 @@ DEFAULTS: dict[str, Any] = {
     "cash_reserve_uzs": 0,
     "cash_required": False,  # True: an unreadable 1C cash position → HOLD for the whole basket
     "supplier_credit_usd": {},  # CardCode → approved unused credit
+    # Customer debt: a firm order from a customer with debt overdue more than this many days is flagged (the order
+    # still counts — whether to ship on credit is not AIPRO's call); customer debt is never counted as cash.
+    "ar_overdue_days": 30,
     # Customer advances: a line with a customer / project reference needs a verified, cleared deposit.
     "project_advance_required": True,
     "project_advance_pct": 0.3,

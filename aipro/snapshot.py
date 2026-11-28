@@ -202,6 +202,58 @@ def build_items(products: list[dict[str, Any]], stock: list[dict[str, Any]], sal
     return items
 
 
+def ap_overdue(rows: list[dict[str, Any]], today: date) -> float:
+    """Supplier invoices already past their due date (USD). Pure."""
+    total = 0.0
+    for r in rows:
+        balance = _num(r.get("DocTotal")) - _num(r.get("PaidToDate"))
+        due = _day(r.get("DocDueDate"))
+        if balance > 0 and due is not None and due < today:
+            total += balance
+    return round(total, 2)
+
+
+def customer_debt(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Open customer invoices → per customer: name, the longest overdue days, overdue and total balance per
+    currency (so'm and dollars are never added together). Pure."""
+    out: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        card = str(r.get("card_code") or "")
+        balance = _num(r.get("balance"))
+        if not card or balance <= 0:
+            continue
+        cur = str(r.get("currency") or "UZS").upper()
+        c = out.setdefault(card, {"name": str(r.get("card_name") or ""), "max_days": 0, "overdue": {}, "total": {}})
+        days = _int(r.get("days_overdue"))
+        c["total"][cur] = round(c["total"].get(cur, 0.0) + balance, 2)
+        if days > 0:
+            c["overdue"][cur] = round(c["overdue"].get(cur, 0.0) + balance, 2)
+            c["max_days"] = max(c["max_days"], days)
+    return out
+
+
+def omai_by_item(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """OMAI's ageing rows (facts per lot / bin) → per SAP item code: own units unusable (expired, damaged,
+    quarantine — while SAP may still show them in a usable warehouse), aged value (slow / dead), dead value, flags.
+    Customer-owned and consignment goods are never ours to count. Pure."""
+    out: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        code = str(r.get("sku") or "").strip()
+        if not code or (r.get("ownership") or "own") != "own":
+            continue
+        flags = set(r.get("flags") or [])
+        o = out.setdefault(code, {"unusable": 0.0, "aged": 0.0, "dead": 0.0, "flags": set()})
+        qty, value = _num(r.get("qty")), _num(r.get("value"))
+        if r.get("cond") in ("expired", "damaged", "quarantine") or "expired" in flags:
+            o["unusable"] += qty
+        if {"slow", "dead"} & flags:
+            o["aged"] += value
+        if "dead" in flags:
+            o["dead"] += value
+        o["flags"] |= flags
+    return {k: {**v, "flags": sorted(v["flags"])} for k, v in out.items()}
+
+
 def ap_due(rows: list[dict[str, Any]], today: date) -> list[tuple[date, float]]:
     """Open supplier invoices: (due date, open USD); overdue ones are due today."""
     out = []
@@ -236,6 +288,8 @@ def to_body(snap: Snapshot, codes: set[str] | None = None) -> dict[str, Any]:
         "sources": [dict(s.__dict__) for s in snap.sources.values()],
         "cash_uzs": snap.cash_uzs, "cash_at": snap.cash_at, "ap_due": snap.ap_due, "deposits": snap.deposits,
         "suppliers": snap.suppliers, "whs_names": snap.whs_names,
+        "ar": {c: v for c, v in snap.ar.items() if c in {l.card_code for l in snap.so_lines if keep(l.item_code)}},
+        "ap_overdue_usd": snap.ap_overdue_usd,
     }, default=str, sort_keys=True))
 
 
@@ -273,7 +327,8 @@ def from_body(body: dict[str, Any], snap_id: str) -> Snapshot:
         po_lines=[line(x) for x in body["po"]], so_lines=[line(x) for x in body["so"]], sources=sources,
         cash_uzs=body.get("cash_uzs"), cash_at=dt(body.get("cash_at")),
         ap_due=[(d(a), float(b)) for a, b in body.get("ap_due") or []], deposits=body.get("deposits") or {},
-        suppliers=body.get("suppliers") or {}, whs_names=body.get("whs_names") or {},
+        suppliers=body.get("suppliers") or {}, whs_names=body.get("whs_names") or {}, ar=body.get("ar") or {},
+        ap_overdue_usd=float(body.get("ap_overdue_usd") or 0.0),
     )
 
 
@@ -318,6 +373,26 @@ async def _cash() -> tuple[float | None, datetime | None]:
         return None, None
 
 
+def apply_omai(items: dict[str, Item], by_item: dict[str, dict[str, Any]]) -> None:
+    """OMAI's facts onto the SAP items: unusable units (never more than SAP's usable stock), aged / dead value."""
+    for code, o in by_item.items():
+        item = items.get(code)
+        if item is not None:
+            item.omai_unusable = min(o["unusable"], item.on_hand)
+            item.omai_aged_value, item.omai_dead_value, item.omai_flags = o["aged"], o["dead"], o["flags"]
+
+
+async def _omai() -> tuple[list[dict[str, Any]], datetime | None]:
+    """OMAI's latest ageing facts, when OMAI_READER_URL is set (off otherwise — nothing read, nothing changed)."""
+    from aipro import omai
+
+    try:
+        return await omai.ageing()
+    except Exception as exc:  # noqa: BLE001 — OMAI unreadable = SAP's figures as they are
+        log.warning("AIPRO: OMAI ageing not read: {}", type(exc).__name__)
+        return [], None
+
+
 async def load(run_id: uuid.UUID | None = None, *, with_cash: bool = True) -> Snapshot:
     """Reads everything once. Slow parts (1C) run beside the database reads."""
     from aipro import mgmg
@@ -342,6 +417,12 @@ async def load(run_id: uuid.UUID | None = None, *, with_cash: bool = True) -> Sn
                if not (FAULTY.search(h.get("whs_name") or "") or h["whs_code"] in faulty)]
     last_hist = await mgmg.stock_history_last()
     moves = await mgmg.receipts()
+    try:
+        ar_rows, ar_at = await mgmg.ar_open()
+    except Exception as exc:  # noqa: BLE001 — customer debt is secondary: unreadable = not shown, never a failure
+        log.warning("AIPRO: customer debt not read: {}", type(exc).__name__)
+        ar_rows, ar_at = [], None
+    omai_rows, omai_at = await _omai()
     deposits = await fetch_all("SELECT ref, amount_usd FROM aipro_deposits WHERE amount_usd > 0")
 
     po = open_lines(kinds["sap_po"][0])
@@ -360,6 +441,10 @@ async def load(run_id: uuid.UUID | None = None, *, with_cash: bool = True) -> Sn
                                           if last_hist else None, len(history), True, False)
     sources["sap_sales_lines"] = SourceInfo("sap_sales_lines", sl_at, len(sales_lines), True, False)
     sources["sap_ap"] = SourceInfo("sap_ap", ap_at, len(ap_rows), True, False)
+    sources["sap_ar"] = SourceInfo("sap_ar", ar_at, len(ar_rows), True, False)
+    if omai_at is not None:
+        sources["omai_ageing"] = SourceInfo("omai_ageing", omai_at, len(omai_rows), True, False)
+        apply_omai(items, omai_by_item(omai_rows))
     cash_uzs, cash_at = await cash_task if cash_task else (None, None)
     sources["cash"] = SourceInfo("cash", cash_at, 1 if cash_uzs is not None else 0, cash_uzs is not None, False)
     suppliers = {l.card_code: l.card_name for l in po if l.card_code}
@@ -370,6 +455,7 @@ async def load(run_id: uuid.UUID | None = None, *, with_cash: bool = True) -> Sn
         id="", taken_at=taken, today=today, items=items, po_lines=po, so_lines=so, sources=sources,
         cash_uzs=cash_uzs, cash_at=cash_at, ap_due=ap_due(ap_rows, today),
         deposits={d["ref"]: float(d["amount_usd"]) for d in deposits}, suppliers=suppliers, whs_names=whs_rows,
+        ar=customer_debt(ar_rows), ap_overdue_usd=ap_overdue(ap_rows, today),
     )
     snap.names = name_index(items)
     return snap

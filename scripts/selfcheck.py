@@ -14,7 +14,7 @@ from datetime import date
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-for key in ("DATABASE_URL", "MGMG_READER_URL", "AIPRO_TELEGRAM_BOT_TOKEN", "ONEC_LOGIN", "ONEC_PASSWORD"):
+for key in ("DATABASE_URL", "MGMG_READER_URL", "OMAI_READER_URL", "AIPRO_TELEGRAM_BOT_TOKEN", "ONEC_LOGIN", "ONEC_PASSWORD"):
     os.environ[key] = ""  # never a real database, bot or 1C from a check
 os.environ["AIPRO_WEBHOOK_SECRET"] = "test-secret"
 
@@ -562,10 +562,89 @@ def test_existing_assets() -> None:
     check("per-warehouse stock survives the stored snapshot", snapshot.from_body(body, "s").items["X"].by_whs, {"01": 1})
 
 
+def test_debt_and_omai() -> None:
+    """2026-11-28: customer debt and overdue supplier invoices from SAP (spec «AR AP and credit»); OMAI's ageing
+    facts (off until OMAI_READER_URL is set)."""
+    print("AIPRO — customer debt, OMAI ageing")
+    import asyncio
+    import io
+    from datetime import datetime, timedelta, timezone
+
+    from openpyxl import load_workbook
+
+    from aipro import engine, excel_out, omai, snapshot
+    from aipro import policy as pol
+    from aipro.models import Item, Mapping, OpenLine, OrderLine, Snapshot, SourceInfo
+
+    today = date(2026, 11, 28)
+    now = datetime(2026, 11, 28, 9, tzinfo=timezone.utc)
+    debt = snapshot.customer_debt([
+        {"card_code": "C1", "card_name": "Hilton", "currency": "UZS", "days_overdue": 45, "balance": 1000},
+        {"card_code": "C1", "card_name": "Hilton", "currency": "USD", "days_overdue": 0, "balance": 50},
+        {"card_code": "C2", "card_name": "Paid", "currency": "UZS", "days_overdue": 10, "balance": 0}])
+    check("customer debt: per currency, never added across, the longest overdue kept",
+          debt, {"C1": {"name": "Hilton", "max_days": 45, "overdue": {"UZS": 1000.0}, "total": {"UZS": 1000.0,
+                                                                                                "USD": 50.0}}})
+    check("overdue supplier invoices", snapshot.ap_overdue(
+        [{"DocTotal": 100, "PaidToDate": 20, "DocDueDate": "2026-11-01"},
+         {"DocTotal": 100, "PaidToDate": 0, "DocDueDate": "2026-12-30"}], today), 80.0)
+
+    srcs = {n: SourceInfo(n, now) for n in ("sap_stock", "sap_po", "sap_so", "sap_sales", "sap_products")}
+    x = Item("X", name="Fenix", on_hand=20, sold_90d=90, sales_value_90d=9000, in_stock_days_90d=90,
+             weekly_sales=[7] * 12, last_price=100, suppliers={"S1"})
+    so = [OpenLine(1, 0, "X", 5, today + timedelta(days=10), "C1")]
+    snap = Snapshot("s", now, today, {"X": x}, [], so, srcs, ar=debt)
+    line = OrderLine(2, "1", "X", qty=50, price=100, currency="USD")
+    a = engine.analyse([line], {2: Mapping("X", how="item_code")}, snap, pol.build({}))
+    r = a.results[0]
+    check("a firm order from a customer overdue 45 days (> 30) is flagged, the order still counts",
+          ("CUSTOMER_OVERDUE" in r.reasons, r.evidence.get("overdue_customers"), r.plan.F), (True, ["C1"], 5.0))
+    calm = engine.analyse([line], {2: Mapping("X", how="item_code")}, snap, pol.build({"ar_overdue_days": 60}))
+    check("…not past the policy's days → no flag", "CUSTOMER_OVERDUE" in calm.results[0].reasons, False)
+    check("customer debt never changes the quantity", (r.decision, r.qty), (calm.results[0].decision,
+                                                                            calm.results[0].qty))
+    wb = load_workbook(io.BytesIO(excel_out.write(a, snap, pol.build({}), show_cash=True)))
+    cash_text = " ".join(str(c.value) for row in wb["Cash_Risk"].iter_rows() for c in row if c.value)
+    check_true("Cash_Risk lists the customer's debt for the director", "C1 Hilton" in cash_text and "1,000.00 UZS"
+               in cash_text)
+    wb2 = load_workbook(io.BytesIO(excel_out.write(a, snap, pol.build({}), show_cash=False)))
+    no_cash = " ".join(str(c.value) for row in wb2["Cash_Risk"].iter_rows() for c in row if c.value)
+    check("…and not for a recipient without cash rights", "Hilton" in no_cash, False)
+    body = snapshot.to_body(snap, {"X"})
+    check("the debt of the run's customers is kept in the stored snapshot",
+          snapshot.from_body(body, "s").ar.get("C1", {}).get("max_days"), 45)
+
+    rows = [{"sku": "X", "qty": 4, "cond": "expired", "flags": ["expired"], "value": 400, "ownership": "own"},
+            {"sku": "X", "qty": 3, "cond": "saleable", "flags": ["dead"], "value": 300, "ownership": "own"},
+            {"sku": "X", "qty": 9, "cond": "damaged", "flags": ["damaged"], "value": 0, "ownership": "customer"}]
+    by = snapshot.omai_by_item(rows)
+    check("OMAI: own expired / damaged units are unusable, customer-owned goods never ours",
+          (by["X"]["unusable"], by["X"]["aged"], by["X"]["dead"]), (4.0, 300.0, 300.0))
+    y = Item("X", name="Fenix", on_hand=20, sold_90d=90, sales_value_90d=9000, in_stock_days_90d=90,
+             weekly_sales=[7] * 12, last_price=100, suppliers={"S1"})
+    snapshot.apply_omai({"X": y}, by)
+    s2 = Snapshot("s", now, today, {"X": y}, [], so, srcs)
+    p_omai = engine.plan_item(y, s2, pol.build({}), "A")
+    p_sap = engine.plan_item(x, snap, pol.build({}), "A")
+    check("OMAI's unusable units come off the usable stock", (p_sap.S - p_omai.S, "OMAI_UNUSABLE" in p_omai.notes),
+          (4.0, True))
+    snapshot.apply_omai({"X": y}, {"X": {"unusable": 999, "aged": 0, "dead": 0, "flags": []}})
+    check("…never more than SAP's usable stock", y.omai_unusable, 20)
+    from aipro.config import settings
+
+    check("OMAI not connected → nothing read", (settings.omai_reader_url.get_secret_value(),
+                                                asyncio.run(omai.ageing())), ("", ([], None)))
+    sql = (Path(__file__).resolve().parent / "omai_reader.sql").read_text(encoding="utf-8")
+    check_true("the OMAI reader may only call latest_ageing, read-only",
+               "GRANT EXECUTE ON FUNCTION aipro_feed.latest_ageing() TO aipro_omai_reader" in sql
+               and "default_transaction_read_only = on" in sql)
+
+
 def main() -> int:
     test_aipro()
     test_service()
     test_existing_assets()
+    test_debt_and_omai()
     if FAILURES:
         print(f"\n{len(FAILURES)} check(s) FAILED:")
         for label in FAILURES:

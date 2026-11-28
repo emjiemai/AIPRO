@@ -123,6 +123,12 @@ class Snapshot:
     ap_overdue_usd: float = 0.0  # supplier invoices already past due (SAP), USD
     backtest: dict[str, float] = field(default_factory=dict)  # segment → WAPE of the method in use (newest backtest)
     onec_balances: dict[str, float] = field(default_factory=dict)  # 1C receivables / payables / advances, so'm
+    # From approved files (sources.py): currency → [USD rate, date]; valid supplier quotes (resolved to SAP items);
+    # valid freight options; CRM pipeline (a separate weighted scenario only).
+    fx_rates: dict[str, list[Any]] = field(default_factory=dict)
+    quotes: list[dict[str, Any]] = field(default_factory=list)
+    freight: list[dict[str, Any]] = field(default_factory=list)
+    pipeline: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass

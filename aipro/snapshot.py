@@ -290,6 +290,8 @@ def to_body(snap: Snapshot, codes: set[str] | None = None) -> dict[str, Any]:
         "suppliers": snap.suppliers, "whs_names": snap.whs_names,
         "ar": {c: v for c, v in snap.ar.items() if c in {l.card_code for l in snap.so_lines if keep(l.item_code)}},
         "ap_overdue_usd": snap.ap_overdue_usd, "backtest": snap.backtest, "onec_balances": snap.onec_balances,
+        "fx_rates": snap.fx_rates, "quotes": [q for q in snap.quotes if keep(q["item_code"])],
+        "freight": snap.freight, "pipeline": [p for p in snap.pipeline if keep(p["item_code"])],
     }, default=str, sort_keys=True))
 
 
@@ -329,7 +331,8 @@ def from_body(body: dict[str, Any], snap_id: str) -> Snapshot:
         ap_due=[(d(a), float(b)) for a, b in body.get("ap_due") or []], deposits=body.get("deposits") or {},
         suppliers=body.get("suppliers") or {}, whs_names=body.get("whs_names") or {}, ar=body.get("ar") or {},
         ap_overdue_usd=float(body.get("ap_overdue_usd") or 0.0), backtest=body.get("backtest") or {},
-        onec_balances=body.get("onec_balances") or {},
+        onec_balances=body.get("onec_balances") or {}, fx_rates=body.get("fx_rates") or {},
+        quotes=body.get("quotes") or [], freight=body.get("freight") or [], pipeline=body.get("pipeline") or [],
     )
 
 
@@ -502,6 +505,18 @@ async def load(run_id: uuid.UUID | None = None, *, with_cash: bool = True) -> Sn
         onec_balances=onec_groups,
     )
     snap.names = name_index(items)
+    try:
+        from aipro import policy, sources
+
+        extra = await sources.load(today, await policy.load(), await sku_map(), set(items))
+        snap.fx_rates, snap.quotes, snap.freight, snap.pipeline = (extra["fx"], extra["quotes"], extra["freight"],
+                                                                   extra["pipeline"])
+        if snap.fx_rates:
+            newest = max(v[1] for v in snap.fx_rates.values())
+            snap.sources["fx_file"] = SourceInfo("fx_file", datetime.fromisoformat(newest).replace(tzinfo=taken.tzinfo),
+                                                 len(snap.fx_rates), True, False)
+    except Exception as exc:  # noqa: BLE001 — file data is optional: without it, policy rates and no comparisons
+        log.warning("AIPRO: file data not read: {}", type(exc).__name__)
     return snap
 
 

@@ -975,6 +975,101 @@ def test_not_connected() -> None:
         knowledge.search = real_search
 
 
+def test_files_suppliers_shared() -> None:
+    """2026-11-28: data from approved files (/manba: quotes, freight, rates, CRM pipeline), other suppliers' offers,
+    the pipeline scenario, shared records for other agents (off)."""
+    print("AIPRO — data files, supplier comparison, pipeline, shared records")
+    import asyncio
+    import io
+    from datetime import datetime, timedelta, timezone
+
+    from openpyxl import Workbook
+
+    from aipro import engine, excel_out, shared, sources
+    from aipro import policy as pol
+    from aipro.models import Item, Mapping, OpenLine, OrderLine, Snapshot, SourceInfo
+
+    def book(rows):
+        wb = Workbook()
+        for r in rows:
+            wb.active.append(r)
+        b = io.BytesIO()
+        wb.save(b)
+        return b.getvalue()
+
+    kind, rows, warn = sources.read(book([["Supplier", "Code", "Price", "Currency", "MOQ", "Lead time", "Valid until"],
+                                          ["V200", "x 1", "140", "$", 10, 20, "31.12.2026"],
+                                          ["V200", "", "1", "USD", None, None, None]]), "q.xlsx")
+    check("quotes file recognised; a row without a code skipped with a warning",
+          (kind, rows[0]["code"], rows[0]["price"], rows[0]["currency"], rows[0]["lead_days"], rows[0]["valid_until"],
+           len(warn)), ("quotes", "X1", 140.0, "USD", 20.0, "2026-12-31", 1))
+    kind, rows, _w = sources.read(book([["Mode", "Route", "Freight %", "Transit days"], ["авиа", "Дубай", 8, 5],
+                                        ["sea", "Шанхай", 0.03, 45]]), "f.xlsx")
+    check("freight file: modes and % read", (kind, [(r["mode"], r["pct"], r["transit_days"]) for r in rows]),
+          ("freight", [("air", 0.08, 5), ("sea", 0.03, 45)]))
+    kind, rows, _w = sources.read(book([["Currency", "Rate", "Date"], ["EUR", 1.1, "27.11.2026"],
+                                        ["UZS", 12900, "27.11.2026"]]), "fx.xlsx")
+    check("rates file: so'm given per dollar is turned into USD per so'm",
+          (kind, rows[0]["usd_rate"], round(rows[1]["usd_rate"] * 12900, 6)), ("fx", 1.1, 1.0))
+    kind, rows, _w = sources.read(book([["Customer", "Code", "Qty", "Probability", "Expected date"],
+                                        ["Hilton", "X1", 10, 60, "15.12.2026"]]), "crm.xlsx")
+    check("CRM file: probability as a share", (kind, rows[0]["probability"]), ("pipeline", 0.6))
+    try:
+        sources.read(book([["Name", "Price"], ["x", 1]]), "x.xlsx")
+        got = "read"
+    except sources.SourceFileError:
+        got = "refused"
+    check("unknown columns → refused, never guessed", got, "refused")
+    today = date(2026, 11, 28)
+    check("only valid quotes are used", [r["n"] for r in sources.usable([
+        {"n": 1, "valid_until": "2026-12-01"}, {"n": 2, "valid_until": "2026-11-01"},
+        {"n": 3, "valid_until": None, "uploaded_on": "2026-11-20"}, {"n": 4, "valid_until": None,
+                                                                    "uploaded_on": "2026-09-01"}], today, 30)], [1, 3])
+
+    now = datetime(2026, 11, 28, 9, tzinfo=timezone.utc)
+    srcs = {n: SourceInfo(n, now) for n in ("sap_stock", "sap_po", "sap_so", "sap_sales", "sap_products")}
+    x = Item("X1", name="Fenix", on_hand=2, sold_90d=90, sales_value_90d=18000, in_stock_days_90d=90,
+             weekly_sales=[7] * 12, last_price=150, suppliers={"V100"})
+    so = [OpenLine(1, 0, "X1", 3, today + timedelta(days=10), "C1")]
+    quotes = [{"supplier": "V200", "item_code": "X1", "price": 120.0, "currency": "EUR", "moq": None, "lead_days": 20},
+              {"supplier": "V100", "item_code": "X1", "price": 50.0, "currency": "USD", "moq": None, "lead_days": 5},
+              {"supplier": "V300", "item_code": "X1", "price": 149.0, "currency": "USD", "moq": None, "lead_days": 90}]
+    snap = Snapshot("s", now, today, {"X1": x}, [], so, srcs, quotes=quotes, fx_rates={"EUR": [1.1, "2026-11-27"]},
+                    freight=[{"supplier": "*", "mode": "air", "route": "", "pct": 0.08, "per_unit": None,
+                              "transit_days": 5, "valid_until": None},
+                             {"supplier": "*", "mode": "sea", "route": "", "pct": 0.03, "per_unit": None,
+                              "transit_days": 45, "valid_until": None}],
+                    pipeline=[{"customer": "Hilton", "item_code": "X1", "qty": 100, "probability": 0.5,
+                               "expected_date": None}])
+    line = OrderLine(2, "1", "X1", qty=50, price=150, currency="USD")
+    a = engine.analyse([line], {2: Mapping("X1", how="item_code")}, snap, pol.build({}), supplier="V100",
+                       supplier_codes=["V100"])
+    r = a.results[0]
+    check("another supplier's clearly cheaper offer is shown (the rates file's EUR rate used); the chosen supplier's "
+          "own and a barely cheaper one are not", ("ALT_SUPPLIER" in r.reasons, r.evidence.get("alternatives")),
+          (True, ["V200: $132, 20 кун"]))
+    check_true("the rates file is named in the assumptions", any("FX from the approved rates file" in x_
+                                                                 for x_ in a.assumptions))
+    base = next(s_ for s_ in a.scenarios if s_["scenario"] == "base")
+    pipe = next(s_ for s_ in a.scenarios if s_["scenario"] == "pipeline")
+    check("the CRM pipeline is a separate scenario: more there, the decision itself unchanged",
+          (pipe["recommended_units"] > base["recommended_units"], r.qty == base["recommended_units"]), (True, True))
+    log_rows = excel_out.logistics_rows(a, snap)
+    check("logistics options against the customer's date", [(x_[1], x_[7]) for x_ in log_rows],
+          [("air", f"{today + timedelta(days=10):%d.%m.%Y} гача"), ("sea", "кечикади")])
+
+    recs = shared.records(a, "run-1", approved=False)
+    check("shared records: shortages to STOCK, margins to PROFIT", sorted({c for c, _k, _p, _d in recs}),
+          ["profit", "stock"])
+    check("…the approved cash schedule only after approval", [c for c, *_ in shared.records(a, "run-1", approved=True)],
+          ["cash"])
+    check("shared records are off by default: nothing written", asyncio.run(shared.publish(a, "run-1")), 0)
+    sql = (Path(__file__).resolve().parent / "agents_reader.sql").read_text(encoding="utf-8")
+    check_true("other agents may only call aipro_shared.records, read-only",
+               "GRANT EXECUTE ON FUNCTION aipro_shared.records(text, timestamptz) TO aipro_agents_reader" in sql
+               and "default_transaction_read_only = on" in sql)
+
+
 def main() -> int:
     test_aipro()
     test_service()
@@ -983,6 +1078,7 @@ def main() -> int:
     test_learning()
     test_proposals_rules_measures()
     test_not_connected()
+    test_files_suppliers_shared()
     if FAILURES:
         print(f"\n{len(FAILURES)} check(s) FAILED:")
         for label in FAILURES:

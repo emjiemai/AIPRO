@@ -81,6 +81,7 @@ REASONS: dict[str, str] = {
     "SUBSTITUTE_AVAILABLE": "Ўрнини босувчи товар бор (сиёсатда тасдиқланган)",
     "CUSTOMER_OVERDUE": "Мижоз буюртмаси бор, лекин мижознинг муддати ўтган қарзи бор",
     "OMAI_UNUSABLE": "OMAI: омбордаги бир қисми яроқсиз (муддати ўтган / шикастланган) — ҳисобга олинмади",
+    "ALT_SUPPLIER": "Бошқа етказиб берувчининг таклифи арзонроқ ёки тезроқ (буюртмага қўшилмаган)",
 }
 
 
@@ -91,6 +92,7 @@ class Scenario:
     extra_lead: int = 0
     fx_shock: float = 0.0
     credit_withdrawn: bool = False
+    pipeline: bool = False  # CRM deals weighted by probability on top of the forecast (a scenario only)
 
 
 BASE = Scenario()
@@ -195,6 +197,12 @@ def plan_item(item: Item, snap: Snapshot, policy: Policy, abc: str, *, target: d
     days = (horizon_end - today).days
     daily = [rate * policy.season(item.group, (today + timedelta(days=d)).month) for d in range(1, days + 1)]
     forecast = sum(daily)
+    if scenario.pipeline:
+        from aipro.mapping import norm_code
+
+        code = norm_code(item.code)
+        forecast += sum(p["qty"] * p["probability"] for p in snap.pipeline if norm_code(p["item_code"]) == code
+                        and (not p.get("expected_date") or date.fromisoformat(p["expected_date"]) <= horizon_end))
     U = max(forecast - F, 0.0)
     share = U / forecast if forecast > 0 else 0.0
 
@@ -567,6 +575,7 @@ def analyse(lines: list[OrderLine], mappings: dict[int, Mapping], snap: Snapshot
             supplier: str = "", supplier_codes: list[str] | None = None, company: str = "",
             target_date: date | None = None, scenario: Scenario = BASE, with_scenarios: bool = True) -> Analysis:
     supplier_codes = supplier_codes or []
+    policy = with_fx(policy, snap)
     computed = demand.abc_classes(snap.items)
     abc = {code: item.abc or computed[code] for code, item in snap.items.items()}
     hard, soft = _stale(snap, policy)
@@ -592,6 +601,7 @@ def analyse(lines: list[OrderLine], mappings: dict[int, Mapping], snap: Snapshot
         results.append(r)
 
     flag_overdue_customers(results, snap, policy)
+    flag_alternatives(results, snap, policy, supplier_codes)
     exceptions: list[str] = []
     if hard:
         exceptions.append("STALE_DATA: " + ", ".join(hard))
@@ -613,6 +623,9 @@ def analyse(lines: list[OrderLine], mappings: dict[int, Mapping], snap: Snapshot
     additional = additional_items(snap, policy, abc, supplier_codes, set(plans), scenario) if supplier_codes else []
     assumptions = [f"policy default: {k}" for k in policy.defaults_used]
     assumptions.append("customer receipts not counted as cash (conservative)")
+    if snap.fx_rates:
+        assumptions.append("FX from the approved rates file: " + ", ".join(
+            f"{c} {v[0]:g} ({v[1]})" for c, v in sorted(snap.fx_rates.items())))
     assumptions.append("sales = SAP invoices − credit notes (Billz cheques reach SAP as invoices; never added twice)")
 
     analysis = Analysis(
@@ -625,9 +638,60 @@ def analyse(lines: list[OrderLine], mappings: dict[int, Mapping], snap: Snapshot
         analysis.scenarios = [scenario_summary(analysis, BASE)] + [
             scenario_summary(analyse(lines, mappings, snap, policy, supplier=supplier, supplier_codes=supplier_codes,
                                      company=company, target_date=target_date, scenario=s, with_scenarios=False), s)
-            for s in scenarios(policy)[1:]
+            for s in scenarios(policy)[1:] + ([Scenario("pipeline", pipeline=True)] if snap.pipeline else [])
         ]
     return analysis
+
+
+def with_fx(policy: Policy, snap: Snapshot) -> Policy:
+    """The policy with the approved rates file's fresh rates instead of its own (same version: the snapshot carries
+    the rates, so the run stays reproducible)."""
+    if not snap.fx_rates:
+        return policy
+    import copy
+
+    values = copy.deepcopy(policy.values)
+    values["fx_usd"] = {**values["fx_usd"], **{c: float(v[0]) for c, v in snap.fx_rates.items()}}
+    return Policy(version=policy.version, values=values, defaults_used=policy.defaults_used)
+
+
+def alternatives(r: LineResult, snap: Snapshot, policy: Policy, own_codes: list[str]) -> list[dict[str, Any]]:
+    """Other suppliers' valid offers for a purchase line that are clearly cheaper landed, or arrive before a shortage
+    the chosen supplier can't cover (spec «Select a feasible mix»: compare suppliers across the basket). Pure."""
+    if r.decision not in (BUY, ADJUST) or not r.item_code or r.landed_unit_usd is None:
+        return []
+    saving = float(policy.get("alt_supplier_min_saving"))
+    out = []
+    for q in snap.quotes:
+        if q["item_code"] != r.item_code or q["supplier"] in own_codes:
+            continue
+        fx = policy.fx(q["currency"])
+        if fx is None:
+            continue
+        landed = q["price"] * fx * (1 + sum(policy.landed_pct([q["supplier"]]).values()))
+        lead = int(q.get("lead_days") or policy.get("default_lead_days"))
+        eta = snap.today + timedelta(days=lead)
+        short = r.plan.shortage_date if r.plan else None
+        cheaper = landed <= r.landed_unit_usd * (1 - saving)
+        faster = bool(short and r.eta and r.eta > short and eta <= short)
+        if cheaper or faster:
+            out.append({"supplier": q["supplier"], "landed_unit_usd": round(landed, 4), "lead_days": lead,
+                        "eta": eta.isoformat(), "valid_until": q.get("valid_until"),
+                        "moq_ok": not q.get("moq") or (r.qty or 0) >= float(q["moq"]),
+                        "why": "cheaper" if cheaper else "faster"})
+    return sorted(out, key=lambda x: (x["landed_unit_usd"], x["lead_days"], x["supplier"]))
+
+
+def flag_alternatives(results: list[LineResult], snap: Snapshot, policy: Policy, own_codes: list[str]) -> None:
+    if not snap.quotes:
+        return
+    for r in results:
+        alts = alternatives(r, snap, policy, own_codes)
+        if alts:
+            if "ALT_SUPPLIER" not in r.reasons:
+                r.reasons.append("ALT_SUPPLIER")
+            r.evidence["alternatives"] = [f"{a['supplier']}: ${a['landed_unit_usd']:g}, {a['lead_days']} кун"
+                                          for a in alts[:3]]
 
 
 def overdue_customers(item_code: str, snap: Snapshot, policy: Policy) -> list[str]:

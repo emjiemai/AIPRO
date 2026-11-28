@@ -49,6 +49,8 @@ class Settings(BaseSettings):
     aipro_learning_enabled: bool = True
     # Monday 09:00 business results (measures.py) to the Director, unasked.
     aipro_measures_weekly: bool = False
+    # Shared records for MIYA / CASH / PROFIT / STOCK (shared.py) — NOT CONNECTED: those agents don't exist yet.
+    aipro_shared_records_enabled: bool = False
 
     # Draft POs in SAP (draft_po.py) — NOT CONNECTED: the owner's decision #5 (an SAP write path agreed with the
     # gateway owner). SAP Business One Service Layer; only drafts (Drafts / oPurchaseOrders), never a real PO.

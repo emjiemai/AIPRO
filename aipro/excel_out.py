@@ -107,7 +107,7 @@ def _evidence_text(e: dict[str, Any]) -> str:
     if not e:
         return ""
     keys = ("F", "U", "SS", "S", "I", "need", "allocated_before", "rate_per_day", "lead_days", "lead_source", "moq",
-            "pack", "price_source", "map", "abc", "xyz", "method", "stale_sources", "overdue_customers")
+            "pack", "price_source", "map", "abc", "xyz", "method", "stale_sources", "overdue_customers", "alternatives")
     return ", ".join(f"{k}={e[k]}" for k in keys if k in e)
 
 
@@ -188,6 +188,27 @@ def before_buying(a: Analysis, snap: Snapshot) -> list[tuple[str, str]]:
     return out
 
 
+def logistics_rows(a: Analysis, snap: Snapshot) -> list[list[Any]]:
+    """Valid freight options for this supplier (and «*»): arrival by mode against the earliest customer date."""
+    from datetime import timedelta
+
+    codes = set(a.supplier_codes) | {"*"}
+    items = {r.item_code for r in a.results if r.item_code}
+    firm = [l.due for l in snap.so_lines if l.item_code in items and l.qty > 0 and l.due]
+    deadline = min(firm) if firm else None
+    rows = []
+    for f in sorted(snap.freight, key=lambda f: (f["transit_days"], f["mode"])):
+        if f["supplier"] not in codes:
+            continue
+        eta = a.today + timedelta(days=int(f["transit_days"]))
+        cost = (f"{f['pct']:.1%}" if f.get("pct") is not None else "") + (
+            f" ${f['per_unit']:g}/дона" if f.get("per_unit") is not None else "")
+        rows.append([f["supplier"], f["mode"], f.get("route") or "", f["transit_days"], eta, cost.strip(),
+                     f.get("valid_until") or "—",
+                     "—" if deadline is None else ("кечикади" if eta > deadline else f"{deadline:%d.%m.%Y} гача")])
+    return rows
+
+
 def _money(by_cur: dict[str, float]) -> str:
     return "; ".join(f"{v:,.2f} {k}" for k, v in sorted(by_cur.items())) or "0"
 
@@ -264,6 +285,15 @@ def write(a: Analysis, snap: Snapshot, policy: Policy, *, show_cash: bool, histo
             ws.cell(row=row, column=2, value=f"{r.plan.shortage_date:%d.%m.%Y} дан {r.plan.shortfall_before_arrival:g} "
                                              f"дона етмайди, буюртма {r.plan.arrival:%d.%m.%Y} да келади — тезлаштириш, "
                                              "кўчириш ёки мижоз санасини келишиш")
+    alts = [(r.item_code, "; ".join(r.evidence.get("alternatives", []))) for r in a.results
+            if r.evidence.get("alternatives")]
+    if alts:
+        row += 2
+        ws.cell(row=row, column=1, value="Бошқа етказиб берувчилар (арзонроқ ёки тезроқ)").font = Font(bold=True)
+        for code, text in alts:
+            row += 1
+            ws.cell(row=row, column=1, value=code)
+            ws.cell(row=row, column=2, value=text)
     moves = before_buying(a, snap)
     if moves:
         row += 2
@@ -409,10 +439,17 @@ def write(a: Analysis, snap: Snapshot, policy: Policy, *, show_cash: bool, histo
     else:
         ws.cell(row=1, column=1, value="Пул, аванс ва қарз маълумоти фақат директор ва молия учун — бу нусхада йўқ.")
         row = 3
+    logistics = logistics_rows(a, snap)
+    if logistics:
+        ws.cell(row=row, column=1, value="Логистика танлови (фрахт файли)").font = Font(bold=True)
+        row = _table(ws, ["Етказиб берувчи", "Транспорт", "Йўналиш", "Транзит кун", "Келиши мумкин", "Харажат",
+                          "Амал қилади", "Мижоз санаси"], logistics, start_row=row + 1, formats={5: DATE})
+        row += 1
     ws.cell(row=row, column=1, value="Сценарийлар").font = Font(bold=True)
     sc_headers = ["Сценарий", "Тавсия дона", "Тавсия USD", "HOLD", "Тақчиллик"] + (
         ["Пул етмайди", "Қисқартирилди USD"] if show_cash else [])
-    names = {"base": "асосий", "low_demand": "талаб пасаяди", "disruption": "кечикиш + курс + кредит йўқ"}
+    names = {"base": "асосий", "low_demand": "талаб пасаяди", "disruption": "кечикиш + курс + кредит йўқ",
+             "pipeline": "CRM эҳтимолий буюртмалари қўшилса"}
     sc_rows = [[names.get(s["scenario"], s["scenario"]), s["recommended_units"], s["recommended_spend_usd"], s["holds"],
                 s["shortages"]] + (["ҳа" if s["cash_breach"] else "йўқ", s["cash_cut_usd"]] if show_cash else [])
                for s in a.scenarios]

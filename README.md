@@ -56,6 +56,16 @@ Built to EMJIEM's «AIPRO AI Procurement Agent Build Specification» — details
    analysis again on fresh data first; if a decision moved, the new workbook comes back instead.
 5. `/bekor` cancels.
 
+**Data files** (no live connection exists for them): send an `.xlsx` with the caption `/manba` — AIPRO recognises
+the kind by its columns, shows a summary, saves on ✅ (Director or `AIPRO_UPLOAD_ROLES`):
+
+| Kind | Columns (at least) | Used for |
+| --- | --- | --- |
+| Supplier quotes | supplier (CardCode), code, price (+ currency, MOQ, pack, lead time, valid until, Incoterm, terms) | other suppliers' clearly cheaper / faster offers next to each purchase line (ALT_SUPPLIER), never put into the order |
+| Freight | mode (air / road / sea / rail), transit days, freight % or $ per unit (+ supplier, route, valid until) | «Логистика танлови» on Cash_Risk: arrival by mode vs the customer's date |
+| Exchange rates | currency, rate, date | instead of policy rates while ≤ `fx_max_age_days` old |
+| CRM pipeline | customer, code, qty, probability (+ expected date) | a separate «pipeline» scenario only — never demand |
+
 **The Director's commands** (they work while AIPRO is switched off too):
 
 | Command | What |
@@ -102,6 +112,7 @@ decision moves.
 | `MGMG_READER_URL` | — | mgmg-db as `aipro_reader` |
 | `OMAI_READER_URL` | not set | OMAI's ageing facts (`scripts/omai_reader.sql`) — **not connected** |
 | `AIPRO_DRAFT_PO_ENABLED`, `SAP_SL_URL`, `SAP_SL_COMPANY`, `SAP_SL_USER`, `SAP_SL_PASSWORD` (`SAP_SL_VERIFY_TLS`, `SAP_PO_CURRENCY`) | off / not set | Draft POs in SAP via Service Layer — **not connected** (owner's decision #5). Without them the Director gets the PO file after ✅ |
+| `AIPRO_SHARED_RECORDS_ENABLED` | `false` | Facts for MIYA / CASH / PROFIT / STOCK in `aipro_outbox` (read via `scripts/agents_reader.sql`) — **not connected**, those agents don't exist yet |
 | `AIPRO_AI_ENABLED`, `OPENROUTER_API_KEY`, `AIPRO_AI_MODEL` | off / not set | The AI explanation under each summary — **not connected** (owner's decision #1) |
 | `ONEC_ODATA_URL` / `ONEC_LOGIN` / `ONEC_PASSWORD` | not set | 1C cash — not connected; empty = cash not verified |
 
@@ -125,6 +136,7 @@ never the production token (its webhook belongs to aipro-api).
 
 | Date | Change |
 | --- | --- |
+| 2026-11-28 | **Data files, supplier comparison, pipeline, shared records.** `/manba` (`sources.py`): supplier quotes, freight, exchange rates, CRM pipeline from approved files — checked, summarised, saved on ✅; expired quotes never used. Other suppliers' offers clearly cheaper landed (≥ `alt_supplier_min_saving`) or arriving before a shortage are shown per line (ALT_SUPPLIER, Summary section). Freight options vs customer dates on Cash_Risk. The pipeline is its own scenario. Shared records for other agents (`shared.py`, `aipro_outbox`, `agents_reader.sql`) built, off. Whole service checked end to end on local Postgres (incl. a fake SAP: one draft, a second tap finds it). |
 | 2026-11-28 | **Built, not connected:** draft POs in SAP (`draft_po.py`: fresh re-check, every line inside the approval, one draft per approval, a retry finds the run's draft in SAP first — never a second; the PO file is sent after every ✅ meanwhile); 1C receivables / payables / advances by account group (`onec.position`, Cash_Risk — when 1C is connected); the knowledge base (`knowledge.py`, `/bilim`, versioned, reviewed, in-force dates; full-text search) and the AI explanation (`ai.py`: no customer refs, cash or people sent; dropped when it uses a number it wasn't given). |
 | 2026-11-28 | **Learning, proposals, rules, results** (spec «Learning must improve measurable decisions», «editable approved policy», «Measure business results»). `learning.py`: AIPRO's own daily sales copy (`aipro_sales_daily`) and its forecasts (`aipro_forecasts`) every morning; Sunday rolling-origin backtest (train 90 days, test 28, no future data; windows > 20 % out of stock skipped) of current / 28-day average / exponential smoothing / Croston-SBA by segment (`aipro_backtests`); a method only proposed when ≥ 5 % better on ≥ 20 windows; policy `forecast_methods` uses it after 8 weeks of own history; the backtest error lowers confidence. `proposals.py` + `/taklif`: forecast-method, lead-time and code-map proposals with evidence, ✅ = new policy version. `rules.py` + `/qoida`: the rules as a workbook round trip, diff shown, ✅ saves (stale files refused). `measures.py` + `/natija` (and `AIPRO_MEASURES_WEEKLY`). Checked end to end on local Postgres. |
 | 2026-11-28 | **Customer debt and OMAI ageing.** Customer debt from SAP's open invoices (`aipro_feed.ar_open`, run the updated `mgmg_reader.sql` again on mgmg-db): a firm order from a customer overdue more than policy `ar_overdue_days` (30) is flagged CUSTOMER_OVERDUE (the order still counts; debt is never cash); Cash_Risk shows those customers' debt per currency and overdue supplier invoices (director / cash roles only). **OMAI ageing — written, not connected:** with `OMAI_READER_URL` (run `scripts/omai_reader.sql` on OMAI's database first) OMAI's expired / damaged own units come off the usable stock and its aged / dead values replace the estimate. Unset = nothing read. |

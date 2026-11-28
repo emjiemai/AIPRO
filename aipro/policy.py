@@ -79,6 +79,12 @@ DEFAULTS: dict[str, Any] = {
     "forecast_methods": {},
     "backtest_min_gain": 0.05,
     "backtest_min_points": 20,
+    # Data files (/manba): exchange rates older than this are not used (policy fx_usd instead); quotes and freight
+    # without a «valid until» are used this many days after upload; another supplier's offer is shown when its
+    # landed cost is at least this much lower (or it arrives before a shortage the chosen one can't cover).
+    "fx_max_age_days": 7,
+    "quote_max_age_days": 30,
+    "alt_supplier_min_saving": 0.05,
     # Additional items: at most this many suggested.
     "max_additional_items": 50,
 }

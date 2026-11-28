@@ -456,6 +456,9 @@ async def analyse_and_deliver(rid: str, run_id: uuid.UUID) -> None:
         a, snap, pol = await analyse_run(run, run_id=run_id)
         await _save(run, a, status="analysed", step=None, analysed_at="now")
         await deliver(run, a, snap, pol, run_id)
+        from aipro import shared
+
+        await shared.publish(a, rid)
         await log_action(agent=AGENT, action="aipro_analysed", target_system="postgres", status="success",
                          run_id=run_id, mode="write", payload={"lines": len(a.results), "additional": len(a.additional),
                                                                "holds": sum(r.decision == HOLD for r in a.results)})
@@ -515,6 +518,9 @@ async def approve(rid: str, approver: int, callback: dict[str, Any], run_id: uui
                 f"\n✅ Тасдиқланди: {len(store.approval_lines(a))} та қатор, максимал {_usd(store.max_spend(a))}. "
                 "Харид буюртмаси (PO) ҳали яратилмайди.", run_id)
     await _send_po_file(run, a, approver, run_id)
+    from aipro import shared
+
+    await shared.publish(a, rid, approved=True)
     if run["uploader_telegram_id"] != approver:
         await _say(run["uploader_telegram_id"], f"✅ Директор AIPRO таҳлилини тасдиқлади: "
                                                 f"{escape(run.get('supplier') or '')}", run_id)

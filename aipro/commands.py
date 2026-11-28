@@ -92,6 +92,12 @@ async def _bilim(chat: int, message: dict[str, Any]) -> str:
     return "aipro_knowledge_draft"
 
 
+def sources_caption(message: dict[str, Any]) -> bool:
+    from aipro.sources import is_source_caption
+
+    return is_source_caption(message.get("caption") or "")
+
+
 def proposal_keyboard(pid: int) -> dict[str, Any]:
     return {"inline_keyboard": [[{"text": "✅ Қабул", "callback_data": f"{PREFIX}:y:{pid}"},
                                  {"text": "❌ Рад", "callback_data": f"{PREFIX}:n:{pid}"}]]}
@@ -131,6 +137,14 @@ async def handle_message(employee: dict[str, Any], message: dict[str, Any], run_
         if cmd == "/taklif":
             return await _taklif(chat)
         return await rules.send(chat, run_id)
+    if message.get("document") and sources_caption(message):
+        from aipro import sources
+        from aipro.flow import may_upload
+
+        if not (is_director or may_upload(employee)):
+            await _say(chat, "Маълумот файлини фақат директор ва рухсат берилганлар юборади.")
+            return "aipro_command_refused"
+        return await sources.take(chat, message["document"], run_id)
     if is_director and message.get("document") and rules.is_rules_file(message["document"]):
         return await rules.take(chat, message["document"], run_id)
     return None
@@ -162,6 +176,15 @@ async def handle_callback(prefix: str, rest: str, callback: dict[str, Any], run_
             return f"aipro_proposal_{status}"
         if action in ("ry", "rn"):
             return await rules.decide(arg, action == "ry", int(clicker), callback, bot, run_id)
+        if action in ("sy", "sn"):
+            from aipro import sources
+
+            status = await sources.decide(arg, action == "sy", int(clicker))
+            note = {"saved": "✅ Сақланди", "cancelled": "❌ Бекор қилинди"}.get(status, "Ёпилган")
+            await bot.answer_callback(callback.get("id", ""), note)
+            await bot.edit_message(chat, mid, escape(message.get("text") or "") + f"\n{note}",
+                                   reply_markup={"inline_keyboard": []})
+            return f"aipro_source_{status}"
         if action in ("ky", "kn"):
             from aipro import knowledge
 

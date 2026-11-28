@@ -192,3 +192,68 @@ CREATE TABLE IF NOT EXISTS aipro_knowledge (
     UNIQUE (title, version)
 );
 CREATE INDEX IF NOT EXISTS idx_aipro_knowledge_text ON aipro_knowledge USING gin (to_tsvector('simple', text));
+
+-- Data from approved files (sources.py, /manba): checked, shown, saved on the Director's ✅.
+CREATE TABLE IF NOT EXISTS aipro_source_drafts (
+    id          UUID         PRIMARY KEY DEFAULT gen_random_uuid(),
+    kind        TEXT         NOT NULL CHECK (kind IN ('quotes', 'freight', 'fx', 'pipeline')),
+    rows        JSONB        NOT NULL,
+    created_by  BIGINT       NOT NULL,
+    created_at  TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    status      TEXT         NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'saved', 'cancelled'))
+);
+CREATE TABLE IF NOT EXISTS aipro_quotes (
+    id           BIGSERIAL    PRIMARY KEY,
+    supplier     TEXT         NOT NULL,
+    code         TEXT         NOT NULL,
+    price        NUMERIC      NOT NULL,
+    currency     TEXT         NOT NULL,
+    moq          NUMERIC,
+    pack         NUMERIC,
+    lead_days    NUMERIC,
+    valid_until  DATE,
+    incoterm     TEXT,
+    terms        TEXT,
+    uploaded_by  TEXT,
+    uploaded_at  TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS aipro_freight (
+    id            BIGSERIAL    PRIMARY KEY,
+    supplier      TEXT         NOT NULL DEFAULT '*',
+    mode          TEXT         NOT NULL,
+    route         TEXT,
+    pct           NUMERIC,
+    per_unit      NUMERIC,
+    transit_days  INTEGER      NOT NULL,
+    valid_until   DATE,
+    uploaded_by   TEXT,
+    uploaded_at   TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS aipro_fx (
+    currency     TEXT         NOT NULL,
+    usd_rate     NUMERIC      NOT NULL CHECK (usd_rate > 0),
+    rate_date    DATE         NOT NULL,
+    uploaded_by  TEXT,
+    uploaded_at  TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    PRIMARY KEY (currency, rate_date)
+);
+CREATE TABLE IF NOT EXISTS aipro_pipeline (
+    id             BIGSERIAL    PRIMARY KEY,
+    customer       TEXT,
+    code           TEXT         NOT NULL,
+    qty            NUMERIC      NOT NULL,
+    probability    NUMERIC      NOT NULL CHECK (probability > 0 AND probability <= 1),
+    expected_date  DATE,
+    uploaded_by    TEXT,
+    uploaded_at    TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+
+-- Shared records for other agents (shared.py, not connected): facts only, read through scripts/agents_reader.sql.
+CREATE TABLE IF NOT EXISTS aipro_outbox (
+    id          BIGSERIAL    PRIMARY KEY,
+    created_at  TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    channel     TEXT         NOT NULL CHECK (channel IN ('stock', 'miya', 'profit', 'cash')),
+    kind        TEXT         NOT NULL,
+    payload     JSONB        NOT NULL,
+    dedupe_key  TEXT         NOT NULL UNIQUE
+);

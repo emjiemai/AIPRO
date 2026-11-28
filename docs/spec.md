@@ -145,6 +145,20 @@ Over lead time + review interval (horizon): **need = F + U + SS − S − I**, c
   without customer refs, cash or people + up to 3 knowledge passages; an answer with a number not in the facts is
   dropped; appended to the summary only.
 
+## Data files, suppliers, pipeline, shared records (28.11)
+
+* `/manba` (`sources.py`): quotes / freight / fx / pipeline recognised by column names; draft → ✅ → `aipro_quotes`,
+  `aipro_freight`, `aipro_fx`, `aipro_pipeline` (pipeline replaced as a whole). Quotes resolved to SAP items by SAP
+  code or `aipro_sku_map`; used only while valid (`valid_until`, else `quote_max_age_days` after upload).
+* `engine.with_fx`: fresh rates (≤ `fx_max_age_days`) replace policy rates, named in the assumptions; the snapshot
+  keeps them (reproducible).
+* `engine.alternatives` / ALT_SUPPLIER: another supplier's offer ≥ `alt_supplier_min_saving` cheaper landed, or
+  arriving before a shortage the chosen supplier can't cover; MOQ fit shown; never put into the order.
+* `excel_out.logistics_rows`: freight options for the supplier (and «*») — arrival vs the earliest firm customer date.
+* Scenario «pipeline»: CRM quantity × probability added to the forecast, in the scenario table only.
+* `shared.py` (`AIPRO_SHARED_RECORDS_ENABLED`, off): stock (shortages), miya (transfer / expedite tasks), profit
+  (margins), cash (approved payment schedule) → `aipro_outbox`; read via `aipro_shared.records(channel, since)`.
+
 ## The workbook (`excel_out.py`)
 
 Summary · Order_Review (every uploaded line: SKU, requested / recommended, decision, dates, supplier, prices, landed

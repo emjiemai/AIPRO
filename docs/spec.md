@@ -159,6 +159,15 @@ Over lead time + review interval (horizon): **need = F + U + SS − S − I**, c
 * `shared.py` (`AIPRO_SHARED_RECORDS_ENABLED`, off): stock (shortages), miya (transfer / expedite tasks), profit
   (margins), cash (approved payment schedule) → `aipro_outbox`; read via `aipro_shared.records(channel, since)`.
 
+## Analogues and SWOT (28.11)
+
+* `engine.analogue_rate`: policy `analogues` {new: {code, factor}} — only while the item's own history is short or
+  empty; ANALOGUE_USED, confidence −0.15. New Garmin models replacing old ones: `phase_out_items` (old: firm orders
+  only) + `substitutes` (offer the old stock) + `analogues` (the new one's demand from the old).
+* `engine.swot` → Cash_Risk: S (avoided buying, WAIT lines), W (single-supplier items), O (other offers, transfers /
+  substitutes), T (season ending below `season_end_index` in the next 3 months, product replacement, the low-demand
+  and disruption scenarios' effect) — each with its evidence.
+
 ## The workbook (`excel_out.py`)
 
 Summary · Order_Review (every uploaded line: SKU, requested / recommended, decision, dates, supplier, prices, landed

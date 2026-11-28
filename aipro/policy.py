@@ -85,6 +85,11 @@ DEFAULTS: dict[str, Any] = {
     "fx_max_age_days": 7,
     "quote_max_age_days": 30,
     "alt_supplier_min_saving": 0.05,
+    # New products with little history (spec: «use approved analogues … and lower confidence»): item code →
+    # {"code": the analogue's SAP code, "factor": its demand × this}. Used only while the item's own history is short.
+    "analogues": {},
+    # SWOT: a season index below this over the next three months is «season ending».
+    "season_end_index": 0.8,
     # Additional items: at most this many suggested.
     "max_additional_items": 50,
 }

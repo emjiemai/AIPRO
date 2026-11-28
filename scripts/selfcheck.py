@@ -1070,6 +1070,51 @@ def test_files_suppliers_shared() -> None:
                and "default_transaction_read_only = on" in sql)
 
 
+def test_analogues_swot() -> None:
+    """2026-11-28: new products from an approved analogue (lower confidence); the evidence-linked SWOT."""
+    print("AIPRO — analogues, SWOT")
+    import io
+    from datetime import datetime, timezone
+
+    from openpyxl import load_workbook
+
+    from aipro import engine, excel_out
+    from aipro import policy as pol
+    from aipro.models import Item, Mapping, OrderLine, Snapshot, SourceInfo
+
+    today = date(2026, 11, 28)
+    now = datetime(2026, 11, 28, 9, tzinfo=timezone.utc)
+    srcs = {n: SourceInfo(n, now) for n in ("sap_stock", "sap_po", "sap_so", "sap_sales", "sap_products")}
+    new = Item("NEW", name="Fenix 9", on_hand=0, sold_90d=0, weekly_sales=[], suppliers={"V1"}, group="Watch")
+    old = Item("OLD", name="Fenix 8", on_hand=5, sold_90d=90, sales_value_90d=9000, in_stock_days_90d=90,
+               weekly_sales=[7] * 12, suppliers={"V1"}, group="Watch")
+    snap = Snapshot("s", now, today, {"NEW": new, "OLD": old}, [], [], srcs)
+    p = pol.build({"analogues": {"NEW": {"code": "OLD", "factor": 0.5}}})
+    plan = engine.plan_item(new, snap, p, "A")
+    check("a new item without history takes its approved analogue's rate × factor, flagged",
+          (round(plan.rate, 4), "ANALOGUE_USED" in plan.notes), (0.5, True))
+    check("…without an analogue it has no demand", engine.plan_item(new, snap, pol.build({}), "A").rate, 0.0)
+    check("…and its confidence is lower", engine._confidence(plan, None, None, [], True) <
+          engine._confidence(engine.plan_item(old, snap, p, "A"), None, None, [], True), True)
+    check("an item with its own history ignores the analogue rule",
+          "ANALOGUE_USED" in engine.plan_item(old, snap, pol.build({"analogues": {"OLD": {"code": "NEW"}}}), "A").notes,
+          False)
+    season = {"Watch": {str(m): (0.5 if m in (12, 1, 2) else 1.0) for m in range(1, 13)}}
+    p2 = pol.build({"season_index": season, "phase_out_items": ["OLD"]})
+    a = engine.analyse([OrderLine(2, "1", "OLD", qty=50, price=100, currency="USD")], {2: Mapping("OLD", how="item_code")},
+                       snap, p2, supplier="V1", supplier_codes=["V1"])
+    points = engine.swot(a, snap, p2)
+    kinds = {(k, w) for k, w, _e in points}
+    check_true("SWOT: single supplier, season ending, product replacement — each with evidence",
+               ("W", "Етказиб берувчига боғлиқлик: товарнинг бошқа манбаи йўқ") in kinds
+               and ("T", "Мавсум тугаяпти — кейинги 3 ой талаб пасаяди") in kinds
+               and ("T", "Товар алмашмоқда (янги модель) — эски захира қолиши мумкин") in kinds
+               and all(e for _k, _w, e in points))
+    text = " ".join(str(c.value) for row in load_workbook(io.BytesIO(excel_out.write(a, snap, p2, show_cash=False)))[
+        "Cash_Risk"].iter_rows() for c in row if c.value)
+    check_true("the SWOT is on Cash_Risk", "SWOT (ҳар бири далил билан)" in text)
+
+
 def main() -> int:
     test_aipro()
     test_service()
@@ -1079,6 +1124,7 @@ def main() -> int:
     test_proposals_rules_measures()
     test_not_connected()
     test_files_suppliers_shared()
+    test_analogues_swot()
     if FAILURES:
         print(f"\n{len(FAILURES)} check(s) FAILED:")
         for label in FAILURES:

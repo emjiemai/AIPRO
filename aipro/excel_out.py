@@ -453,7 +453,12 @@ def write(a: Analysis, snap: Snapshot, policy: Policy, *, show_cash: bool, histo
     sc_rows = [[names.get(s["scenario"], s["scenario"]), s["recommended_units"], s["recommended_spend_usd"], s["holds"],
                 s["shortages"]] + (["ҳа" if s["cash_breach"] else "йўқ", s["cash_cut_usd"]] if show_cash else [])
                for s in a.scenarios]
-    _table(ws, sc_headers, sc_rows, start_row=row + 1)
+    row = _table(ws, sc_headers, sc_rows, start_row=row + 1)
+    points = engine.swot(a, snap, policy)
+    if points:
+        row += 1
+        ws.cell(row=row, column=1, value="SWOT (ҳар бири далил билан)").font = Font(bold=True)
+        _table(ws, ["", "Нима", "Далил / нимани ўзгартиради"], [list(p) for p in points], start_row=row + 1)
     ws.column_dimensions["A"].width = 48
     for col in "BCDEFG":
         ws.column_dimensions[col].width = 18

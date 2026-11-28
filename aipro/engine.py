@@ -82,6 +82,7 @@ REASONS: dict[str, str] = {
     "CUSTOMER_OVERDUE": "Мижоз буюртмаси бор, лекин мижознинг муддати ўтган қарзи бор",
     "OMAI_UNUSABLE": "OMAI: омбордаги бир қисми яроқсиз (муддати ўтган / шикастланган) — ҳисобга олинмади",
     "ALT_SUPPLIER": "Бошқа етказиб берувчининг таклифи арзонроқ ёки тезроқ (буюртмага қўшилмаган)",
+    "ANALOGUE_USED": "Янги товар: тасдиқланган ўхшаш товар сотуви асосида (ишонч паст)",
 }
 
 
@@ -191,7 +192,7 @@ def plan_item(item: Item, snap: Snapshot, policy: Policy, abc: str, *, target: d
         inbound[due] = inbound.get(due, 0.0) + po.qty
 
     # Forecast by day, season applied; firm orders consume it.
-    r = demand.daily_rate(item, policy)
+    r = analogue_rate(item, snap, policy, demand.daily_rate(item, policy))
     notes.extend(r.notes)
     rate = r.rate * scenario.demand_factor
     days = (horizon_end - today).days
@@ -248,6 +249,63 @@ def plan_item(item: Item, snap: Snapshot, policy: Policy, abc: str, *, target: d
         substitutes=subs, method=method,
         backtest_wape=snap.backtest.get("intermittent" if r.intermittent else r.xyz),
     )
+
+
+def analogue_rate(item: Item, snap: Snapshot, policy: Policy, own: demand.Rate) -> demand.Rate:
+    """A new item with short or no history takes its approved analogue's rate × factor (and says so). Pure."""
+    rule = (policy.get("analogues") or {}).get(item.code)
+    short = item.sold_90d <= 0 or {"SHORT_HISTORY", "NO_STOCK_HISTORY"} & set(own.notes)
+    if not rule or not short or rule.get("code") not in snap.items or rule.get("code") == item.code:
+        return own
+    factor = float(rule.get("factor", 1.0))
+    ref = demand.daily_rate(snap.items[rule["code"]], policy)
+    return demand.Rate(rate=ref.rate * factor, sigma=ref.sigma * factor, history_days=own.history_days, xyz=ref.xyz,
+                       intermittent=ref.intermittent, notes=sorted(set(own.notes) | {"ANALOGUE_USED"}))
+
+
+def swot(a: Analysis, snap: Snapshot, policy: Policy) -> list[tuple[str, str, str]]:
+    """Season, supplier concentration, replacement and demand-shock checks, each with its evidence and what it
+    changes (spec «Season SWOT and crises … Link each SWOT point to evidence and a quantity, timing or risk change»).
+    (S / W / O / T, the point, the evidence). Pure."""
+    out: list[tuple[str, str, str]] = []
+    t = totals(a.results)
+    if t["avoided_usd"] >= 1:
+        out.append(("S", "Захира ва йўлдаги товар ортиқча харидни олди", f"${t['avoided_usd']:,.0f} камроқ харид"))
+    covered = [r for r in a.results if r.decision == WAIT]
+    if covered:
+        out.append(("S", "Баъзи товарлар ҳозир керак эмас", f"{len(covered)} та қатор WAIT (қолдиқ / йўлдаги)"))
+    items = [snap.items[r.item_code] for r in a.results if r.item_code in snap.items]
+    single = sorted({i.code for i in items if len(i.suppliers) <= 1})
+    if single:
+        out.append(("W", "Етказиб берувчига боғлиқлик: товарнинг бошқа манбаи йўқ",
+                    f"{len(single)} та товар ({', '.join(single[:5])}) — битта етказиб берувчи"))
+    alts = [r for r in a.results if r.evidence.get("alternatives")]
+    if alts:
+        out.append(("O", "Бошқа етказиб берувчиларнинг арзон / тез таклифлари", f"{len(alts)} та қаторда"))
+    moves = [r for r in a.results if r.plan and (r.plan.transfers or r.plan.substitutes)]
+    if moves:
+        out.append(("O", "Мавжуд захира: кўчириш ёки ўрнини босувчи", f"{len(moves)} та товар — харид камаяди"))
+    limit = float(policy.get("season_end_index"))
+    ending = []
+    for i in items:
+        months = [((a.today.month - 1 + k) % 12) + 1 for k in range(1, 4)]
+        idx = sum(policy.season(i.group, m) for m in months) / 3
+        if idx < limit:
+            ending.append(f"{i.code} ({idx:.2f})")
+    if ending:
+        out.append(("T", "Мавсум тугаяпти — кейинги 3 ой талаб пасаяди", "; ".join(ending[:5])))
+    phase = sorted({r.item_code for r in a.results if r.item_code in policy.get("phase_out_items")})
+    if phase:
+        out.append(("T", "Товар алмашмоқда (янги модель) — эски захира қолиши мумкин", ", ".join(phase[:5])))
+    by = {s["scenario"]: s for s in a.scenarios}
+    if "base" in by and "low_demand" in by:
+        diff = by["base"]["recommended_spend_usd"] - by["low_demand"]["recommended_spend_usd"]
+        if diff >= 1:
+            out.append(("T", "Талаб пасайса (сценарий) — харид камаяди", f"${diff:,.0f} кам тавсия"))
+    if "base" in by and "disruption" in by and by["disruption"]["shortages"] > by["base"]["shortages"]:
+        out.append(("T", "Кечикиш / курс / кредит йўқлиги (сценарий) — тақчиллик ошади",
+                    f"{by['base']['shortages']} → {by['disruption']['shortages']} та товар"))
+    return out
 
 
 def warehouse_transfers(item: Item, so_lines: list, arrival: date, today: date) -> list[dict[str, Any]]:
@@ -355,6 +413,8 @@ def _confidence(plan: ItemPlan | None, mapping: Mapping | None, cost: costing.Un
             score -= 0.1
         if "TARGET_BEFORE_LEAD" in plan.notes:
             score -= 0.05
+        if "ANALOGUE_USED" in plan.notes:
+            score -= 0.15
         if plan.backtest_wape is not None:  # spec: confidence reflects backtest quality, not self-assurance
             score -= 0.2 if plan.backtest_wape > 1.0 else 0.1 if plan.backtest_wape > 0.6 else 0.0
     if cost is not None:

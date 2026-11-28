@@ -156,6 +156,9 @@ class TelegramBot:
         await self._call("setWebhook", {"url": url, "secret_token": secret,
                                         "allowed_updates": ["message", "callback_query"]})
 
+    async def webhook_info(self) -> dict[str, Any]:
+        return await self._call("getWebhookInfo", {}) or {}
+
     async def set_commands(self) -> None:
         await self._call("setMyCommands", {"commands": [
             {"command": "xarid", "description": "Харид буюртмасини таҳлил қилиш (Excel)"},

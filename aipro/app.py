@@ -161,6 +161,42 @@ async def health() -> dict[str, Any]:
     return {"status": "ok", "database": ok, "enabled": settings.aipro_enabled}
 
 
+@app.get("/health/check")
+async def health_check() -> dict[str, Any]:
+    """What is set up and what isn't — yes / no only, never a secret or a figure (to find why the bot is quiet)."""
+    import os
+
+    out: dict[str, Any] = {
+        "commit": (os.environ.get("RENDER_GIT_COMMIT") or "")[:7], "enabled": settings.aipro_enabled,
+        "bot_token_set": bool(settings.aipro_telegram_bot_token.get_secret_value()),
+        "webhook_secret_set": bool(settings.aipro_webhook_secret.get_secret_value()),
+        "public_url_known": bool(settings.base_url), "ai_key_set": bool(settings.openrouter_api_key.get_secret_value()),
+        "mgmg_reader_set": bool(settings.mgmg_reader_url.get_secret_value()), "autopilot": settings.aipro_autopilot,
+    }
+    try:
+        await db.fetch_one("SELECT 1 AS x")
+        out["database"] = "ok"
+    except Exception as exc:  # noqa: BLE001
+        out["database"] = f"error: {type(exc).__name__}"
+    try:
+        out["director_found"] = bool(await mgmg.directors())
+        push = await mgmg.latest_push()
+        out["sap_last_push"] = push.isoformat() if push else None
+        out["mgmg_reader"] = "ok"
+    except Exception as exc:  # noqa: BLE001
+        out["mgmg_reader"] = f"error: {type(exc).__name__}"
+    try:
+        async with TelegramBot() as bot:
+            info = await bot.webhook_info()
+        expected = f"{settings.base_url}/telegram/webhook/{settings.aipro_webhook_secret.get_secret_value()}"
+        out["telegram"] = {"webhook_ok": info.get("url") == expected, "webhook_set": bool(info.get("url")),
+                           "pending_updates": info.get("pending_update_count"),
+                           "last_error": info.get("last_error_message")}
+    except Exception as exc:  # noqa: BLE001
+        out["telegram"] = f"error: {type(exc).__name__}"
+    return out
+
+
 @app.post("/telegram/webhook/{secret}")
 async def telegram_webhook(secret: str, request: Request) -> JSONResponse:
     expected = settings.aipro_webhook_secret.get_secret_value()

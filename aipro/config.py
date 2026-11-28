@@ -50,6 +50,21 @@ class Settings(BaseSettings):
     # Monday 09:00 business results (measures.py) to the Director, unasked.
     aipro_measures_weekly: bool = False
 
+    # Draft POs in SAP (draft_po.py) — NOT CONNECTED: the owner's decision #5 (an SAP write path agreed with the
+    # gateway owner). SAP Business One Service Layer; only drafts (Drafts / oPurchaseOrders), never a real PO.
+    aipro_draft_po_enabled: bool = False
+    sap_sl_url: str = ""  # e.g. https://<server>:50000/b1s/v1
+    sap_sl_company: str = ""
+    sap_sl_user: str = ""
+    sap_sl_password: SecretStr = SecretStr("")
+    sap_sl_verify_tls: bool = True
+    sap_po_currency: str = "USD"
+
+    # The AI explanation (ai.py) — NOT CONNECTED: the owner's decision #1 (personal data / sending data to an AI).
+    aipro_ai_enabled: bool = False
+    openrouter_api_key: SecretStr = SecretStr("")
+    aipro_ai_model: str = ""
+
     # 1C «Бухгалтерия для Узбекистана» on Clobus, OData, read-only — the cash position.
     onec_odata_url: str = ""
     onec_login: str = ""

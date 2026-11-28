@@ -39,6 +39,30 @@ def money_accounts(chart: list[dict[str, Any]]) -> dict[str, str]:
     return out
 
 
+# Account groups beside cash (НСБУ 21; verify on the real chart when 1C is connected): receivables, advances paid
+# to suppliers, payables, advances received from customers.
+GROUPS = {"receivables": ("40",), "advances_paid": ("43",), "payables": ("60",), "advances_received": ("63",)}
+
+
+def all_accounts(chart: list[dict[str, Any]]) -> dict[str, str]:
+    return {row.get("Ref_Key"): str(row.get("Code") or "").strip() for row in chart if not row.get("DeletionMark")}
+
+
+def group_balances(rows: list[dict[str, Any]], accounts: dict[str, str]) -> dict[str, float]:
+    """So'm per group (absolute: payables carry a credit balance). Pure."""
+    field = next((k for r in rows[:20] for k, v in r.items()
+                  if k.startswith("Сумма") and k.endswith("Balance") and isinstance(v, (int, float))), None)
+    out = {g: 0.0 for g in GROUPS}
+    if field is None:
+        return {}
+    for r in rows:
+        code = accounts.get(r.get("Account_Key"), "")
+        for g, prefixes in GROUPS.items():
+            if code[:2] in prefixes:
+                out[g] += float(r.get(field) or 0)
+    return {g: round(abs(v), 2) for g, v in out.items()}
+
+
 def total_balance(rows: list[dict[str, Any]], accounts: dict[str, str]) -> float:
     """The so'm total on the money accounts. OneCError when the balance field isn't there. Pure."""
     field = next((k for r in rows[:20] for k, v in r.items()
@@ -66,6 +90,11 @@ async def _get(client: httpx.AsyncClient, resource: str, params: dict[str, str] 
 
 async def cash_total(at: datetime, transport: httpx.AsyncBaseTransport | None = None) -> float:
     """Cash + bank on the money accounts at ``at``, in so'm."""
+    return (await position(at, transport))[0]
+
+
+async def position(at: datetime, transport: httpx.AsyncBaseTransport | None = None) -> tuple[float, dict[str, float]]:
+    """(cash + bank so'm, the other groups' so'm) at ``at`` — one chart read, one balance read."""
     if not settings.onec_configured:
         raise OneCError("1C is not configured (ONEC_ODATA_URL / ONEC_LOGIN / ONEC_PASSWORD)")
     async with httpx.AsyncClient(base_url=settings.onec_odata_url.strip().rstrip("/") + "/", timeout=90.0,
@@ -80,4 +109,4 @@ async def cash_total(at: datetime, transport: httpx.AsyncBaseTransport | None = 
                 break
             except OneCError:
                 continue
-        return total_balance(rows, money_accounts(chart))
+        return total_balance(rows, money_accounts(chart)), group_balances(rows, all_accounts(chart))

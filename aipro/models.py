@@ -122,6 +122,7 @@ class Snapshot:
     ar: dict[str, dict[str, Any]] = field(default_factory=dict)
     ap_overdue_usd: float = 0.0  # supplier invoices already past due (SAP), USD
     backtest: dict[str, float] = field(default_factory=dict)  # segment → WAPE of the method in use (newest backtest)
+    onec_balances: dict[str, float] = field(default_factory=dict)  # 1C receivables / payables / advances, so'm
 
 
 @dataclass

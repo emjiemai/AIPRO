@@ -383,6 +383,15 @@ def write(a: Analysis, snap: Snapshot, policy: Policy, *, show_cash: bool, histo
             row += 1
             ws.cell(row=row, column=1, value="Етказиб берувчи кредити (сиёсат, USD)")
             ws.cell(row=row, column=2, value="; ".join(f"{k}: {v:,.0f}" for k, v in sorted(credit.items())))
+        if snap.onec_balances:
+            labels = {"receivables": "1С: мижозлар қарзи (сўм)", "advances_received": "1С: олинган аванслар (сўм)",
+                      "payables": "1С: етказиб берувчиларга қарз (сўм)",
+                      "advances_paid": "1С: берилган аванслар (сўм)"}
+            for key, label in labels.items():
+                if key in snap.onec_balances:
+                    row += 1
+                    ws.cell(row=row, column=1, value=label)
+                    ws.cell(row=row, column=2, value=round(snap.onec_balances[key], 0))
         debt = debt_rows(a, snap, policy)
         row += 2
         ws.cell(row=row, column=1, value="Мижозлар қарзи (SAP) — буюртмаси бор мижозлар; пул деб ҳисобланмайди"

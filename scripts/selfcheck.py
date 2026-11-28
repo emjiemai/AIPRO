@@ -14,7 +14,7 @@ from datetime import date
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-for key in ("DATABASE_URL", "MGMG_READER_URL", "OMAI_READER_URL", "AIPRO_TELEGRAM_BOT_TOKEN", "ONEC_LOGIN", "ONEC_PASSWORD"):
+for key in ("DATABASE_URL", "MGMG_READER_URL", "OMAI_READER_URL", "OPENROUTER_API_KEY", "SAP_SL_PASSWORD", "AIPRO_TELEGRAM_BOT_TOKEN", "ONEC_LOGIN", "ONEC_PASSWORD"):
     os.environ[key] = ""  # never a real database, bot or 1C from a check
 os.environ["AIPRO_WEBHOOK_SECRET"] = "test-secret"
 
@@ -836,6 +836,145 @@ def test_proposals_rules_measures() -> None:
         commands._say = real
 
 
+def test_not_connected() -> None:
+    """2026-11-28: built but NOT connected until the owner allows — draft POs in SAP (#5), 1C debts and advances,
+    the AI explanation (#1); the knowledge base (stored, reviewed, used only for explanations)."""
+    print("AIPRO — draft PO, 1C balances, knowledge, AI (off)")
+    import asyncio
+    import io
+    import json
+    import uuid
+    import zipfile
+
+    import httpx
+    from openpyxl import load_workbook
+    from pydantic import SecretStr
+
+    from aipro import ai, draft_po, knowledge, onec
+    from aipro.config import settings
+    from aipro.models import Analysis, LineResult, OrderLine
+
+    lines = [{"item_code": "X", "qty": 25.0, "unit_price_usd": 150.0, "supplier": "S1", "payment_terms": "net 30",
+              "incoterm": "FCA"}]
+    body = draft_po.payload("run-1", "V100", lines, date(2027, 1, 15))
+    check("draft PO body: a DRAFT purchase order tagged with the run, the approved lines only",
+          (body["DocObjectCode"], body["CardCode"], body["Comments"], body["DocDueDate"],
+           body["DocumentLines"][0]["Quantity"], body["DocumentLines"][0]["UnitPrice"]),
+          ("oPurchaseOrders", "V100", "AIPRO run run-1", "2027-01-15", 25.0, 150.0))
+    try:
+        draft_po.payload("run-1", "", lines, None)
+        got = "made"
+    except draft_po.DraftError:
+        got = "refused"
+    check("no SAP supplier code → no draft", got, "refused")
+    ws = load_workbook(io.BytesIO(draft_po.po_file({"id": "r", "supplier_codes": ["V100"], "supplier": "Garmin"},
+                                                   lines)))["PO"]
+    check("the PO file to enter by hand", (ws["B1"].value, ws["A6"].value, ws["B6"].value, ws["D6"].value),
+          ("V100", "X", 25, 3750))
+    check("SAP drafts are off by default", draft_po.enabled(), False)
+    try:
+        asyncio.run(draft_po.make("r", 1, uuid.uuid4()))
+        got = "made"
+    except draft_po.DraftError as exc:
+        got = "№5" in exc.text
+    check("…and asking anyway says it isn't connected", got, True)
+
+    posts: list = []
+    existing: list = []
+
+    def sap(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/Login"):
+            return httpx.Response(200, json={"SessionId": "s"})
+        if request.method == "GET":
+            return httpx.Response(200, json={"value": existing})
+        posts.append(json.loads(request.content))
+        return httpx.Response(201, json={"DocEntry": 77})
+
+    saved = (settings.sap_sl_url, settings.sap_sl_company, settings.sap_sl_user, settings.sap_sl_password)
+    try:
+        settings.sap_sl_url, settings.sap_sl_company, settings.sap_sl_user = "https://sap.test/b1s/v1", "MGM", "u"
+        settings.sap_sl_password = SecretStr("p")
+        t = httpx.MockTransport(sap)
+        check("a draft is posted once", (asyncio.run(draft_po.create_in_sap("run-1", body, transport=t)), len(posts)),
+              (77, 1))
+        existing.append({"DocEntry": 77})
+        check("a retry finds this run's draft in SAP and posts nothing (no duplicate)",
+              (asyncio.run(draft_po.create_in_sap("run-1", body, transport=t)), len(posts)), (77, 1))
+    finally:
+        settings.sap_sl_url, settings.sap_sl_company, settings.sap_sl_user, settings.sap_sl_password = saved
+
+    chart = [{"Ref_Key": "a", "Code": "4010"}, {"Ref_Key": "b", "Code": "6010"}, {"Ref_Key": "c", "Code": "6310"},
+             {"Ref_Key": "d", "Code": "5010"}]
+    rows = [{"Account_Key": "a", "СуммаBalance": 900.0}, {"Account_Key": "b", "СуммаBalance": -400.0},
+            {"Account_Key": "c", "СуммаBalance": -100.0}, {"Account_Key": "d", "СуммаBalance": 50.0}]
+    check("1C receivables / payables / advances by account group (not connected)",
+          onec.group_balances(rows, onec.all_accounts(chart)),
+          {"receivables": 900.0, "advances_paid": 0.0, "payables": 400.0, "advances_received": 100.0})
+
+    f = knowledge.parse_caption("/bilim Incoterms 2020 | incoterms | Молия | 01.12.2026 | 31.12.2030")
+    check("knowledge caption read", (f["title"], f["kind"], f["owner"], f["effective_from"], f["expires_on"]),
+          ("Incoterms 2020", "incoterms", "Молия", date(2026, 12, 1), date(2030, 12, 31)))
+    for caption in ("/bilim Only title", "/bilim T | poem | X", "/bilim T | sop | X | someday"):
+        try:
+            knowledge.parse_caption(caption)
+            got = "accepted"
+        except knowledge.KnowledgeError:
+            got = "refused"
+        check(f"bad caption refused: {caption}", got, "refused")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("word/document.xml", "<w:document><w:p><w:t>FCA named place</w:t></w:p><w:p><w:t>Риск</w:t></w:p>"
+                                        "</w:document>")
+    check("text from a .docx", knowledge.extract(buf.getvalue(), "rules.docx"), "FCA named place\nРиск")
+    check("text from a .txt", knowledge.extract("Қоида 1".encode(), "a.txt"), "Қоида 1")
+    for name, content in (("a.exe", b"x"), ("a.txt", b"   ")):
+        try:
+            knowledge.extract(content, name)
+            got = "read"
+        except knowledge.KnowledgeError:
+            got = "refused"
+        check(f"knowledge file refused: {name}", got, "refused")
+    docs = [{"status": "approved", "effective_from": date(2026, 1, 1), "expires_on": None, "t": 1},
+            {"status": "approved", "effective_from": date(2027, 1, 1), "expires_on": None, "t": 2},
+            {"status": "approved", "effective_from": None, "expires_on": date(2026, 11, 1), "t": 3},
+            {"status": "draft", "effective_from": None, "expires_on": None, "t": 4}]
+    check("only approved documents in force are used", [d["t"] for d in knowledge.current(docs, date(2026, 11, 28))],
+          [1])
+
+    line = OrderLine(2, "1", "X", qty=50, ref="Hilton")
+    res = LineResult(line, "ADJUST", 25.0, 50.0, item_code="X", item_name="Fenix", reasons=["NEED_LOWER"],
+                     line_total_usd=3750.0, landed_unit_usd=150.0)
+    a = Analysis("k", "s", 0, "c", date(2026, 11, 28), "S1", [], "GARMIN", None, [res], [], [], None, False, 0.0, [],
+                 [], [])
+    sent = json.dumps(ai.facts(a), ensure_ascii=False)
+    check("what the AI would get has no customer / project reference", ("Hilton" in sent, "Fenix" in sent),
+          (False, True))
+    check("an explanation with only given numbers passes, an invented number fails",
+          (ai.numbers_ok("25 дона, 3,750 USD", sent), ai.numbers_ok("40 дона", sent)), (True, False))
+    check("the AI is off by default: nothing sent", (ai.enabled(), asyncio.run(ai.explain(a))), (False, None))
+
+    def model(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": [{"message": {"content": answer}}]})
+
+    saved_ai = (settings.aipro_ai_enabled, settings.openrouter_api_key, settings.aipro_ai_model)
+    real_search = knowledge.search
+    try:
+        settings.aipro_ai_enabled, settings.openrouter_api_key, settings.aipro_ai_model = True, SecretStr("k"), "m"
+
+        async def no_docs(q, limit=3):
+            return []
+
+        knowledge.search = no_docs
+        answer = "Эҳтиёж 25 дона, шунинг учун 50 эмас."
+        check("when switched on, a grounded explanation is used",
+              asyncio.run(ai.explain(a, transport=httpx.MockTransport(model))), answer)
+        answer = "Эҳтиёж 31 дона."
+        check("…an invented figure is dropped", asyncio.run(ai.explain(a, transport=httpx.MockTransport(model))), None)
+    finally:
+        settings.aipro_ai_enabled, settings.openrouter_api_key, settings.aipro_ai_model = saved_ai
+        knowledge.search = real_search
+
+
 def main() -> int:
     test_aipro()
     test_service()
@@ -843,6 +982,7 @@ def main() -> int:
     test_debt_and_omai()
     test_learning()
     test_proposals_rules_measures()
+    test_not_connected()
     if FAILURES:
         print(f"\n{len(FAILURES)} check(s) FAILED:")
         for label in FAILURES:

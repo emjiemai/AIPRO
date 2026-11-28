@@ -434,6 +434,9 @@ async def deliver(run: dict[str, Any], a: Analysis, snap: Snapshot, pol: policy.
     uploader = run["uploader_telegram_id"]
     keyboard = approve_keyboard(rid) if has_purchase(a) else None
     directors = await mgmg.directors()
+    from aipro import ai
+
+    note = await ai.explain(a) if ai.enabled() else None  # not connected: None
     name = excel_out.file_name(a)
     async with _bot(run_id) as bot:
         for chat in [uploader] + [d for d in directors if d != uploader]:
@@ -441,8 +444,8 @@ async def deliver(run: dict[str, Any], a: Analysis, snap: Snapshot, pol: policy.
             cash = is_director or sees_cash(run.get("uploader_role") or "")
             content = excel_out.write(a, snap, pol, show_cash=cash, file_name=run.get("file_name") or "")
             await bot.send_file(content, name, str(chat))
-            await bot.send_message(summary_text(a, cash, title), chat_id=str(chat),
-                                   reply_markup=keyboard if is_director else None)
+            text = summary_text(a, cash, title) + (f"\n🧠 {escape(note)}" if note else "")
+            await bot.send_message(text, chat_id=str(chat), reply_markup=keyboard if is_director else None)
 
 
 async def analyse_and_deliver(rid: str, run_id: uuid.UUID) -> None:
@@ -466,6 +469,24 @@ async def analyse_and_deliver(rid: str, run_id: uuid.UUID) -> None:
                                                     "/xarid билан қайта юборинг.", run_id)
         except Exception:  # noqa: BLE001
             pass
+
+
+async def _send_po_file(run: dict[str, Any], a: Analysis, approver: int, run_id: uuid.UUID) -> None:
+    """The approved lines as a PO file to enter by hand; the SAP draft button only when that is connected."""
+    from aipro import draft_po
+
+    try:
+        lines = store.approval_lines(a)
+        keyboard = ({"inline_keyboard": [[{"text": "📝 SAP'да PO лойиҳаси", "callback_data": f"aiq:po:{run['id']}"}]]}
+                    if draft_po.enabled() else None)
+        async with _bot(run_id) as bot:
+            await bot.send_file(draft_po.po_file(run, lines), f"AIPRO_PO_{excel_out.file_name(a)[6:]}",
+                                str(approver))
+            await bot.send_message("📝 Тасдиқланган қаторлар — PO учун файл" + (
+                "" if keyboard else " (SAP'га ёзиш уланмаган — қўлда киритилади)."), chat_id=str(approver),
+                reply_markup=keyboard)
+    except Exception as exc:  # noqa: BLE001 — the approval is recorded either way
+        log.warning("PO file not sent: {}", type(exc).__name__)
 
 
 async def approve(rid: str, approver: int, callback: dict[str, Any], run_id: uuid.UUID) -> str:
@@ -493,6 +514,7 @@ async def approve(rid: str, approver: int, callback: dict[str, Any], run_id: uui
     await _edit(callback, _card_text(callback) +
                 f"\n✅ Тасдиқланди: {len(store.approval_lines(a))} та қатор, максимал {_usd(store.max_spend(a))}. "
                 "Харид буюртмаси (PO) ҳали яратилмайди.", run_id)
+    await _send_po_file(run, a, approver, run_id)
     if run["uploader_telegram_id"] != approver:
         await _say(run["uploader_telegram_id"], f"✅ Директор AIPRO таҳлилини тасдиқлади: "
                                                 f"{escape(run.get('supplier') or '')}", run_id)

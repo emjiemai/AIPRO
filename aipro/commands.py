@@ -51,6 +51,47 @@ async def _natija(chat: int, run_id: uuid.UUID) -> None:
         await _say(chat, "❗ Натижаларни ҳисоблаб бўлмади — бироздан кейин қайта уриниб кўринг.")
 
 
+async def _draft_po(run_id: str, who: int, run_uuid: uuid.UUID) -> None:
+    from aipro import draft_po
+
+    try:
+        text = await draft_po.make(run_id, who, run_uuid)
+    except draft_po.DraftError as exc:
+        text = f"❗ {exc.text}"
+    except Exception as exc:  # noqa: BLE001
+        log.error("Draft PO failed: {}", type(exc).__name__)
+        text = "❗ PO лойиҳасини яратиб бўлмади."
+    await _say(who, escape(text))
+
+
+async def _bilim(chat: int, message: dict[str, Any]) -> str:
+    """/bilim alone: the approved documents; with a document: add it as a draft for review."""
+    from aipro import knowledge
+
+    doc = message.get("document")
+    if not doc:
+        rows = await knowledge.listing()
+        await _say(chat, ("📚 <b>Билимлар базаси</b> (тасдиқланган, амалдаги)\n" + "\n".join(
+            f"• {escape(r['title'])} — {r['kind']}, v{r['version']}, {escape(r['owner'])}" for r in rows))
+            if rows else "📚 Билимлар базаси бўш. Ҳужжатни изоҳ билан юборинг:\n"
+                         "/bilim Номи | тури | эгаси | амал қилиш санаси | тугаш санаси")
+        return "aipro_knowledge_listed"
+    try:
+        fields = knowledge.parse_caption(message.get("caption") or "")
+        async with TelegramBot() as bot:
+            content = await bot.download_file(doc.get("file_id", ""), max_bytes=5_000_000)
+        text = knowledge.extract(content, doc.get("file_name") or "")
+    except knowledge.KnowledgeError as exc:
+        await _say(chat, f"❗ {escape(str(exc))}")
+        return "aipro_knowledge_refused"
+    row = await knowledge.add(fields, text, doc.get("file_name") or "", chat)
+    keyboard = {"inline_keyboard": [[{"text": "✅ Тасдиқлаш", "callback_data": f"{PREFIX}:ky:{row['id']}"},
+                                     {"text": "❌ Рад", "callback_data": f"{PREFIX}:kn:{row['id']}"}]]}
+    await _say(chat, f"📚 «{escape(fields['title'])}» v{row['version']} ({fields['kind']}, {escape(fields['owner'])}): "
+                     f"{len(text):,} белги ўқилди.\nБошланиши: {escape(text[:300])}…\nБазага қўшилсинми?", keyboard)
+    return "aipro_knowledge_draft"
+
+
 def proposal_keyboard(pid: int) -> dict[str, Any]:
     return {"inline_keyboard": [[{"text": "✅ Қабул", "callback_data": f"{PREFIX}:y:{pid}"},
                                  {"text": "❌ Рад", "callback_data": f"{PREFIX}:n:{pid}"}]]}
@@ -77,7 +118,9 @@ async def handle_message(employee: dict[str, Any], message: dict[str, Any], run_
     cmd, _rest = _cmd(message)
     chat = int(employee["telegram_user_id"])
     is_director = employee.get("role") == DIRECTOR_ROLE
-    if cmd in ("/natija", "/taklif", "/qoida"):
+    if cmd == "/bilim" and is_director:
+        return await _bilim(chat, message)
+    if cmd in ("/natija", "/taklif", "/qoida", "/bilim"):
         if not is_director:
             await _say(chat, ONLY_DIRECTOR)
             return "aipro_command_refused"
@@ -119,5 +162,20 @@ async def handle_callback(prefix: str, rest: str, callback: dict[str, Any], run_
             return f"aipro_proposal_{status}"
         if action in ("ry", "rn"):
             return await rules.decide(arg, action == "ry", int(clicker), callback, bot, run_id)
+        if action in ("ky", "kn"):
+            from aipro import knowledge
+
+            status = await knowledge.decide(arg, action == "ky", int(clicker))
+            note = {"approved": "✅ Билимлар базасига қўшилди", "rejected": "❌ Қўшилмади"}.get(status, "Ёпилган")
+            await bot.answer_callback(callback.get("id", ""), note)
+            await bot.edit_message(chat, mid, escape(message.get("text") or "") + f"\n{note}",
+                                   reply_markup={"inline_keyboard": []})
+            return f"aipro_knowledge_{status}"
+        if action == "po":
+            await bot.answer_callback(callback.get("id", ""), "⏳ Янги маълумот билан текширилмоқда…")
+            from aipro import flow
+
+            flow._background(None, _draft_po, arg, int(clicker), run_id)  # noqa: SLF001
+            return "aipro_draft_po_started"
         await bot.answer_callback(callback.get("id", ""), "Номаълум амал")
         return "aipro_unknown"

@@ -162,4 +162,5 @@ class TelegramBot:
             {"command": "bekor", "description": "Бекор қилиш"},
             {"command": "natija", "description": "Натижалар (директор)"},
             {"command": "taklif", "description": "AIPRO таклифлари (директор)"},
-            {"command": "qoida", "description": "Қоидалар (директор)"}]})
+            {"command": "qoida", "description": "Қоидалар (директор)"},
+            {"command": "bilim", "description": "Билимлар базаси (директор)"}]})

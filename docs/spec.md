@@ -130,6 +130,21 @@ Over lead time + review interval (horizon): **need = F + U + SS − S − I**, c
 * **Results** (`measures.py`, `/natija`, `AIPRO_MEASURES_WEEKLY`): the spec's measures; a figure without data is N/A
   with the reason (cash forecast error needs 1C).
 
+## Built, not connected (28.11)
+
+* **Draft PO** (`draft_po.py`; `AIPRO_DRAFT_PO_ENABLED` + Service Layer settings; owner's decision #5): from a
+  recorded approval only; fresh re-check, `store.approval_covers` (else «new approval needed»); one `Drafts` /
+  oPurchaseOrders per approval (`aipro_po_drafts`, run id key, Comments «AIPRO run <id>»); a retry looks the run's
+  draft up in SAP first. Meanwhile ✅ sends `AIPRO_PO_….xlsx` to enter by hand.
+* **1C** (`onec.position`; not connected by the owner): cash + receivables (40xx), advances paid (43xx), payables
+  (60xx), advances received (63xx) — Cash_Risk, director / cash roles; the account groups to be verified on the real
+  chart when connected.
+* **Knowledge base** (`knowledge.py`, `/bilim`): versioned by title, owner, effective / expiry dates, draft → ✅ by
+  the Director; only approved documents in force are searched; used only by the AI explanation.
+* **AI explanation** (`ai.py`; `AIPRO_AI_ENABLED`, `OPENROUTER_API_KEY`, `AIPRO_AI_MODEL`; owner's decision #1): facts
+  without customer refs, cash or people + up to 3 knowledge passages; an answer with a number not in the facts is
+  dropped; appended to the summary only.
+
 ## The workbook (`excel_out.py`)
 
 Summary · Order_Review (every uploaded line: SKU, requested / recommended, decision, dates, supplier, prices, landed

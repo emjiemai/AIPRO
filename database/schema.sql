@@ -160,3 +160,35 @@ CREATE TABLE IF NOT EXISTS aipro_rule_drafts (
     status          TEXT         NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'saved', 'cancelled')),
     policy_version  INTEGER
 );
+
+-- Draft POs in SAP (draft_po.py, not connected): one per approval; a retry finds the draft already in SAP first.
+CREATE TABLE IF NOT EXISTS aipro_po_drafts (
+    run_id         UUID         PRIMARY KEY REFERENCES aipro_runs(id),
+    status         TEXT         NOT NULL CHECK (status IN ('creating', 'created', 'failed')),
+    sap_doc_entry  INTEGER,
+    payload        JSONB        NOT NULL,
+    error          TEXT,
+    created_by     BIGINT,
+    created_at     TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+
+-- The versioned knowledge base (knowledge.py): documents reviewed by the Director before use; never policy.
+CREATE TABLE IF NOT EXISTS aipro_knowledge (
+    id              UUID         PRIMARY KEY DEFAULT gen_random_uuid(),
+    title           TEXT         NOT NULL,
+    kind            TEXT         NOT NULL,
+    owner           TEXT         NOT NULL,
+    effective_from  DATE,
+    expires_on      DATE,
+    version         INTEGER      NOT NULL,
+    status          TEXT         NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'approved', 'rejected', 'retired')),
+    text            TEXT         NOT NULL,
+    file_name       TEXT,
+    sha             TEXT,
+    created_by      BIGINT,
+    created_at      TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    reviewer        BIGINT,
+    reviewed_at     TIMESTAMPTZ,
+    UNIQUE (title, version)
+);
+CREATE INDEX IF NOT EXISTS idx_aipro_knowledge_text ON aipro_knowledge USING gin (to_tsvector('simple', text));

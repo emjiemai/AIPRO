@@ -289,7 +289,7 @@ def to_body(snap: Snapshot, codes: set[str] | None = None) -> dict[str, Any]:
         "cash_uzs": snap.cash_uzs, "cash_at": snap.cash_at, "ap_due": snap.ap_due, "deposits": snap.deposits,
         "suppliers": snap.suppliers, "whs_names": snap.whs_names,
         "ar": {c: v for c, v in snap.ar.items() if c in {l.card_code for l in snap.so_lines if keep(l.item_code)}},
-        "ap_overdue_usd": snap.ap_overdue_usd, "backtest": snap.backtest,
+        "ap_overdue_usd": snap.ap_overdue_usd, "backtest": snap.backtest, "onec_balances": snap.onec_balances,
     }, default=str, sort_keys=True))
 
 
@@ -329,6 +329,7 @@ def from_body(body: dict[str, Any], snap_id: str) -> Snapshot:
         ap_due=[(d(a), float(b)) for a, b in body.get("ap_due") or []], deposits=body.get("deposits") or {},
         suppliers=body.get("suppliers") or {}, whs_names=body.get("whs_names") or {}, ar=body.get("ar") or {},
         ap_overdue_usd=float(body.get("ap_overdue_usd") or 0.0), backtest=body.get("backtest") or {},
+        onec_balances=body.get("onec_balances") or {},
     )
 
 
@@ -358,19 +359,20 @@ async def _complete_flags() -> dict[str, bool]:
     return {kind: not push_capped(kind, payload) for kind, payload in await mgmg.push_audit() if kind in wanted}
 
 
-async def _cash() -> tuple[float | None, datetime | None]:
+async def _cash() -> tuple[float | None, datetime | None, dict[str, float]]:
     from aipro import onec
     from aipro.config import settings
     from aipro.timeutil import now_local
 
     if not settings.onec_configured:
-        return None, None
+        return None, None, {}
     try:
         at = now_local()
-        return await asyncio.wait_for(onec.cash_total(at), timeout=40), at
+        cash, groups = await asyncio.wait_for(onec.position(at), timeout=40)
+        return cash, at, groups
     except Exception as exc:  # noqa: BLE001 — no cash position = «cash not verified», never a crash
         log.warning("AIPRO: 1C cash not read: {}", type(exc).__name__)
-        return None, None
+        return None, None, {}
 
 
 def attach_daily(items: dict[str, Item], rows: list[dict[str, Any]], history: list[tuple[date, str, float]],
@@ -486,7 +488,7 @@ async def load(run_id: uuid.UUID | None = None, *, with_cash: bool = True) -> Sn
     if omai_at is not None:
         sources["omai_ageing"] = SourceInfo("omai_ageing", omai_at, len(omai_rows), True, False)
         apply_omai(items, omai_by_item(omai_rows))
-    cash_uzs, cash_at = await cash_task if cash_task else (None, None)
+    cash_uzs, cash_at, onec_groups = await cash_task if cash_task else (None, None, {})
     sources["cash"] = SourceInfo("cash", cash_at, 1 if cash_uzs is not None else 0, cash_uzs is not None, False)
     suppliers = {l.card_code: l.card_name for l in po if l.card_code}
     for m in moves:
@@ -497,6 +499,7 @@ async def load(run_id: uuid.UUID | None = None, *, with_cash: bool = True) -> Sn
         cash_uzs=cash_uzs, cash_at=cash_at, ap_due=ap_due(ap_rows, today),
         deposits={d["ref"]: float(d["amount_usd"]) for d in deposits}, suppliers=suppliers, whs_names=whs_rows,
         ar=customer_debt(ar_rows), ap_overdue_usd=ap_overdue(ap_rows, today), backtest=await _backtest(),
+        onec_balances=onec_groups,
     )
     snap.names = name_index(items)
     return snap

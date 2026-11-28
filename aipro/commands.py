@@ -1,0 +1,123 @@
+"""The Director's commands in AIPRO's bot (they work while AIPRO is switched off too — none of them advises a purchase):
+
+  /natija   business results (measures.py): a short text + a workbook with the backtest
+  /taklif   AIPRO's open policy proposals, each with ✅ Қабул / ❌ Рад (proposals.py)
+  /qoida    the rules as a workbook to edit and send back (rules.py)
+
+Buttons: ``aiq:<action>:<arg>``. Only the active Director (mgmg-db) may press them.
+"""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any
+
+from aipro import mgmg
+from aipro.config import DIRECTOR_ROLE
+from aipro.db import log_action
+from aipro.log import setup_logging
+from aipro.telegram import TelegramBot, escape
+
+log = setup_logging("aipro-commands")
+PREFIX = "aiq"
+ONLY_DIRECTOR = "Бу буйруқ фақат директор учун."
+
+
+def _cmd(message: dict[str, Any]) -> tuple[str, str]:
+    text = (message.get("text") or message.get("caption") or "").strip()
+    if not text.startswith("/"):
+        return "", text
+    head, _, rest = text.partition(" ")
+    return head.lower().split("@")[0], rest.strip()
+
+
+async def _say(chat: int, text: str, keyboard: dict[str, Any] | None = None) -> None:
+    async with TelegramBot() as bot:
+        await bot.send_message(text, chat_id=str(chat), reply_markup=keyboard)
+
+
+async def _natija(chat: int, run_id: uuid.UUID) -> None:
+    from aipro import measures
+
+    try:
+        summary, content = await measures.report(run_id)
+        async with TelegramBot() as bot:
+            await bot.send_file(content, "AIPRO_natija.xlsx", str(chat))
+            await bot.send_message(summary, chat_id=str(chat))
+        await log_action(agent="aipro", action="aipro_measures", target_system="telegram", status="success",
+                         run_id=run_id, mode="notify")
+    except Exception as exc:  # noqa: BLE001
+        log.error("Measures failed: {}", type(exc).__name__)
+        await _say(chat, "❗ Натижаларни ҳисоблаб бўлмади — бироздан кейин қайта уриниб кўринг.")
+
+
+def proposal_keyboard(pid: int) -> dict[str, Any]:
+    return {"inline_keyboard": [[{"text": "✅ Қабул", "callback_data": f"{PREFIX}:y:{pid}"},
+                                 {"text": "❌ Рад", "callback_data": f"{PREFIX}:n:{pid}"}]]}
+
+
+async def _taklif(chat: int) -> str:
+    from aipro import proposals
+
+    rows = await proposals.open_list()
+    if not rows:
+        await _say(chat, "Ҳозир AIPRO таклифи йўқ.")
+        return "aipro_no_proposals"
+    for r in rows[:20]:
+        kind = proposals.KIND_UZ.get(r["kind"], r["kind"])
+        await _say(chat, f"💡 <b>{escape(kind)}</b>\n{escape(proposals.describe(r))}\n"
+                         "Қабул қилинса — сиёсатнинг янги версияси (олдингиси сақланади).", proposal_keyboard(r["id"]))
+    return "aipro_proposals_listed"
+
+
+async def handle_message(employee: dict[str, Any], message: dict[str, Any], run_id: uuid.UUID) -> str | None:
+    """The Director's commands and the rules workbook sent back; None for anything else."""
+    from aipro import flow, rules
+
+    cmd, _rest = _cmd(message)
+    chat = int(employee["telegram_user_id"])
+    is_director = employee.get("role") == DIRECTOR_ROLE
+    if cmd in ("/natija", "/taklif", "/qoida"):
+        if not is_director:
+            await _say(chat, ONLY_DIRECTOR)
+            return "aipro_command_refused"
+        if cmd == "/natija":
+            await _say(chat, "⏳ Натижалар ҳисобланмоқда…")
+            flow._background(None, _natija, chat, run_id)  # noqa: SLF001
+            return "aipro_measures_started"
+        if cmd == "/taklif":
+            return await _taklif(chat)
+        return await rules.send(chat, run_id)
+    if is_director and message.get("document") and rules.is_rules_file(message["document"]):
+        return await rules.take(chat, message["document"], run_id)
+    return None
+
+
+async def handle_callback(prefix: str, rest: str, callback: dict[str, Any], run_id: uuid.UUID) -> str | None:
+    if prefix != PREFIX:
+        return None
+    from aipro import proposals, rules
+
+    clicker = (callback.get("from") or {}).get("id")
+    who = await mgmg.person(int(clicker)) if clicker else None
+    async with TelegramBot() as bot:
+        if who is None or who.get("status") != "active" or who.get("role") != DIRECTOR_ROLE:
+            await bot.answer_callback(callback.get("id", ""), ONLY_DIRECTOR)
+            return "aipro_unauthorized"
+        action, _, arg = rest.partition(":")
+        message = callback.get("message") or {}
+        chat, mid = str((message.get("chat") or {}).get("id")), message.get("message_id")
+        if action in ("y", "n") and arg.isdigit():
+            status, version = await proposals.decide(int(arg), action == "y", int(clicker))
+            note = {"accepted": "✅ Қабул қилинди" + (f" — сиёсат v{version}" if version else ""),
+                    "rejected": "❌ Рад этилди"}.get(status, "Бу таклиф ёпилган")
+            await bot.answer_callback(callback.get("id", ""), note)
+            await bot.edit_message(chat, mid, escape(message.get("text") or "") + f"\n{note}",
+                                   reply_markup={"inline_keyboard": []})
+            await log_action(agent="aipro", action=f"aipro_proposal_{status}", target_system="postgres",
+                             status="success", run_id=run_id, mode="write")
+            return f"aipro_proposal_{status}"
+        if action in ("ry", "rn"):
+            return await rules.decide(arg, action == "ry", int(clicker), callback, bot, run_id)
+        await bot.answer_callback(callback.get("id", ""), "Номаълум амал")
+        return "aipro_unknown"

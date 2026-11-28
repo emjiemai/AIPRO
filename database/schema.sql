@@ -101,3 +101,62 @@ CREATE TABLE IF NOT EXISTS aipro_actions (
     payload        JSONB        NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_aipro_actions_action ON aipro_actions (action, occurred_at);
+
+-- Learning (learning.py): AIPRO's own daily sales copy, the forecasts it made, backtest results.
+CREATE TABLE IF NOT EXISTS aipro_sales_daily (
+    day         DATE         NOT NULL,
+    item_code   TEXT         NOT NULL,
+    qty         NUMERIC      NOT NULL,  -- net: invoices − credit notes
+    updated_at  TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    PRIMARY KEY (day, item_code)
+);
+CREATE TABLE IF NOT EXISTS aipro_forecasts (
+    made_on       DATE     NOT NULL,
+    item_code     TEXT     NOT NULL,
+    method        TEXT     NOT NULL,
+    horizon_days  INTEGER  NOT NULL,
+    rate          NUMERIC  NOT NULL,
+    forecast_qty  NUMERIC  NOT NULL,
+    segment       TEXT,
+    PRIMARY KEY (made_on, item_code, method, horizon_days)
+);
+CREATE TABLE IF NOT EXISTS aipro_backtests (
+    run_on   DATE     NOT NULL,
+    method   TEXT     NOT NULL,
+    segment  TEXT     NOT NULL,
+    n        INTEGER  NOT NULL,
+    wape     NUMERIC,
+    bias     NUMERIC,
+    mae      NUMERIC,
+    PRIMARY KEY (run_on, method, segment)
+);
+
+-- Proposals (proposals.py): AIPRO may propose a policy change with evidence; only the Director's ✅ makes it a new
+-- policy version (the spec: «AIPRO may propose changes with evidence; it must not change policy itself»).
+CREATE TABLE IF NOT EXISTS aipro_proposals (
+    id              BIGSERIAL    PRIMARY KEY,
+    kind            TEXT         NOT NULL,  -- forecast_method / lead_time / sku_map / …
+    path            TEXT         NOT NULL,  -- the policy key (dot path) it would set
+    value           JSONB        NOT NULL,
+    evidence        JSONB        NOT NULL DEFAULT '{}',
+    status          TEXT         NOT NULL DEFAULT 'proposed'
+                        CHECK (status IN ('proposed', 'accepted', 'rejected', 'superseded')),
+    created_at      TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    decided_at      TIMESTAMPTZ,
+    decided_by      BIGINT,
+    policy_version  INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_aipro_proposals_open ON aipro_proposals (path) WHERE status = 'proposed';
+
+-- A rules workbook sent back to /qoida, checked and waiting for the Director's ✅ (rules.py). Nothing changes before.
+CREATE TABLE IF NOT EXISTS aipro_rule_drafts (
+    id              UUID         PRIMARY KEY DEFAULT gen_random_uuid(),
+    base_version    INTEGER      NOT NULL,
+    body            JSONB        NOT NULL,
+    sku_map         JSONB        NOT NULL,
+    deposits        JSONB        NOT NULL,
+    created_by      BIGINT       NOT NULL,
+    created_at      TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    status          TEXT         NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'saved', 'cancelled')),
+    policy_version  INTEGER
+);

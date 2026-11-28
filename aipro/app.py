@@ -19,7 +19,7 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from aipro import db, flow, mgmg, watch
+from aipro import commands, db, flow, mgmg, watch
 from aipro.config import settings
 from aipro.log import setup_logging
 from aipro.telegram import TelegramBot
@@ -32,7 +32,7 @@ NOT_EMPLOYEE = "Бу бот ЭМЖИЕМ ходимлари учун. Аввал
 NOT_ALLOWED = "AIPRO фақат директор ва рухсат берилган ходимлар учун."
 SWITCHED_OFF = "AIPRO ҳозир ўчирилган."
 HELP = ("📦 <b>AIPRO — харид буюртмаси таҳлили</b>\n/xarid — етказиб берувчининг буюртмасини (Excel) юбориш\n"
-        "/bekor — бекор қилиш")
+        "/bekor — бекор қилиш\nДиректор: /natija — натижалар, /taklif — AIPRO таклифлари, /qoida — қоидалар")
 
 
 def _keep(coro: Any) -> None:
@@ -64,12 +64,19 @@ async def handle_update(update: dict[str, Any]) -> str:
         callback = update.get("callback_query")
         if callback:
             prefix, _, rest = str(callback.get("data") or "").partition(":")
+            if prefix == commands.PREFIX:
+                return await commands.handle_callback(prefix, rest, callback, run_id) or "ignored"
             return await flow.handle_callback(prefix, rest, callback, run_id) or "ignored"
         message = update.get("message") or {}
         if (message.get("chat") or {}).get("type") != "private" or not (message.get("from") or {}).get("id"):
             return "ignored"
         chat = int(message["from"]["id"])
         person = await mgmg.person(chat)
+        if person is not None and person.get("status") == "active":
+            employee = {"telegram_user_id": chat, "role": person["role"], "status": person["status"]}
+            done = await commands.handle_message(employee, message, run_id)  # the Director's, also while off
+            if done is not None:
+                return done
         refusal = gate(person)
         if refusal:
             await _say(chat, refusal)

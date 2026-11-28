@@ -73,6 +73,12 @@ DEFAULTS: dict[str, Any] = {
     # its stock beyond its own firm orders and this many days of its own sales.
     "substitutes": {},
     "substitute_keep_days": 30,
+    # Learning: the forecast method per segment (X / Y / Z / intermittent) — set only by approving a backtest
+    # proposal; empty = the current method everywhere. A method is proposed only when it beats the current one by
+    # backtest_min_gain (relative error) on at least backtest_min_points test windows.
+    "forecast_methods": {},
+    "backtest_min_gain": 0.05,
+    "backtest_min_points": 20,
     # Additional items: at most this many suggested.
     "max_additional_items": 50,
 }
@@ -137,6 +143,19 @@ class Policy:
         if rate is None:
             return None
         return float(rate) * (1 + shock) if cur not in ("USD", "UZS") else float(rate)
+
+
+async def stored() -> tuple[int, dict[str, Any]]:
+    """The newest stored policy document as written (version 0 and {} when none) — the base of a new version."""
+    import json
+
+    from aipro.db import fetch_one
+
+    row = await fetch_one("SELECT version, body FROM aipro_policy ORDER BY version DESC LIMIT 1")
+    if row is None:
+        return 0, {}
+    body = row["body"] if isinstance(row["body"], dict) else json.loads(row["body"] or "{}")
+    return int(row["version"]), body
 
 
 def build(stored: dict[str, Any] | None, version: int = 0) -> Policy:

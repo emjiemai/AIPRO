@@ -112,6 +112,24 @@ Over lead time + review interval (horizon): **need = F + U + SS − S − I**, c
 * **Confidence** falls with name-matched SKUs, short history, intermittent demand, default lead time, SAP price,
   default landed costs, stale secondary sources, unverified cash.
 
+## Learning, proposals, rules, results (28.11)
+
+* **Learning** (`learning.py`, every morning 06:00 and Sunday 07:00 from the watch loop; `AIPRO_LEARNING_ENABLED`):
+  own daily sales copy from SAP's sales lines (`aipro_sales_daily`), the day's 28-day forecasts (`aipro_forecasts`),
+  rolling-origin backtests by segment (`aipro_backtests`: current, ma28, ses, croston-SBA; train 90 / test 28 / step
+  7; test windows > 20 % out of stock skipped). `pick`: a method beating current by `backtest_min_gain` on ≥
+  `backtest_min_points` windows becomes a proposal — never applied by itself. Policy `forecast_methods` by segment is
+  used once an item has 56 days of AIPRO's own history (else METHOD_FALLBACK). Confidence −0.1 (segment WAPE > 60 %)
+  or −0.2 (> 100 %).
+* **Proposals** (`proposals.py`, `/taklif`): forecast method (backtest), supplier lead time (≥ 3 open POs, median ≥ 7
+  days and 25 % off policy), code map (an unknown supplier code seen twice whose file name matches one SAP item).
+  One open proposal per policy path; ✅ = a new policy version (or the map row), ❌ = rejected.
+* **Rules** (`rules.py`, `/qoida`): the effective rules as a workbook; sent back → checked (unknown keys, numbers,
+  service levels, duplicate deposits, macros refused) → the diff → ✅ saves a new policy version + replaces the code
+  map and deposits in one transaction. Based on an older version → refused.
+* **Results** (`measures.py`, `/natija`, `AIPRO_MEASURES_WEEKLY`): the spec's measures; a figure without data is N/A
+  with the reason (cash forecast error needs 1C).
+
 ## The workbook (`excel_out.py`)
 
 Summary · Order_Review (every uploaded line: SKU, requested / recommended, decision, dates, supplier, prices, landed

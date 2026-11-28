@@ -289,7 +289,7 @@ def to_body(snap: Snapshot, codes: set[str] | None = None) -> dict[str, Any]:
         "cash_uzs": snap.cash_uzs, "cash_at": snap.cash_at, "ap_due": snap.ap_due, "deposits": snap.deposits,
         "suppliers": snap.suppliers, "whs_names": snap.whs_names,
         "ar": {c: v for c, v in snap.ar.items() if c in {l.card_code for l in snap.so_lines if keep(l.item_code)}},
-        "ap_overdue_usd": snap.ap_overdue_usd,
+        "ap_overdue_usd": snap.ap_overdue_usd, "backtest": snap.backtest,
     }, default=str, sort_keys=True))
 
 
@@ -328,7 +328,7 @@ def from_body(body: dict[str, Any], snap_id: str) -> Snapshot:
         cash_uzs=body.get("cash_uzs"), cash_at=dt(body.get("cash_at")),
         ap_due=[(d(a), float(b)) for a, b in body.get("ap_due") or []], deposits=body.get("deposits") or {},
         suppliers=body.get("suppliers") or {}, whs_names=body.get("whs_names") or {}, ar=body.get("ar") or {},
-        ap_overdue_usd=float(body.get("ap_overdue_usd") or 0.0),
+        ap_overdue_usd=float(body.get("ap_overdue_usd") or 0.0), backtest=body.get("backtest") or {},
     )
 
 
@@ -371,6 +371,44 @@ async def _cash() -> tuple[float | None, datetime | None]:
     except Exception as exc:  # noqa: BLE001 — no cash position = «cash not verified», never a crash
         log.warning("AIPRO: 1C cash not read: {}", type(exc).__name__)
         return None, None
+
+
+def attach_daily(items: dict[str, Item], rows: list[dict[str, Any]], history: list[tuple[date, str, float]],
+                 today: date, days: int = 90) -> None:
+    """AIPRO's own daily sales (last ``days``, oldest first) and the usable-stock days onto the items. Pure."""
+    start = today - timedelta(days=days)
+    seen_days = {r["day"] for r in rows}
+    if not seen_days:
+        return
+    first = min(seen_days)
+    for r in rows:
+        item = items.get(r["item_code"])
+        i = (r["day"] - start).days
+        if item is not None and 0 <= i < days:
+            if not item.daily_sales:
+                item.daily_sales = [0.0] * days
+            item.daily_sales[i] += float(r["qty"] or 0)
+    instock: dict[str, set[date]] = {}
+    for day, code, qty in history:
+        if qty > 0:
+            instock.setdefault(code, set()).add(day)
+    for item in items.values():
+        if item.daily_sales:
+            skip = max((first - start).days, 0)  # days before AIPRO's copy began are not zero sales
+            item.daily_sales = item.daily_sales[skip:]
+            days_in = instock.get(item.code)
+            item.daily_instock = ([start + timedelta(days=skip + i) in days_in for i in range(len(item.daily_sales))]
+                                  if days_in is not None and history else [])
+
+
+async def _backtest() -> dict[str, float]:
+    from aipro import learning
+
+    try:
+        return await learning.latest_backtest()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("AIPRO: backtest not read: {}", type(exc).__name__)
+        return {}
 
 
 def apply_omai(items: dict[str, Item], by_item: dict[str, dict[str, Any]]) -> None:
@@ -424,6 +462,8 @@ async def load(run_id: uuid.UUID | None = None, *, with_cash: bool = True) -> Sn
         ar_rows, ar_at = [], None
     omai_rows, omai_at = await _omai()
     deposits = await fetch_all("SELECT ref, amount_usd FROM aipro_deposits WHERE amount_usd > 0")
+    own_daily = await fetch_all("SELECT day, item_code, qty FROM aipro_sales_daily WHERE day >= %s AND day < %s",
+                                (today - timedelta(days=90), today))
 
     po = open_lines(kinds["sap_po"][0])
     so = open_lines(kinds["sap_so"][0])
@@ -432,6 +472,7 @@ async def load(run_id: uuid.UUID | None = None, *, with_cash: bool = True) -> Sn
         stock_days=in_stock_days(history, faulty, today), weekly=weekly_sales(sales_lines, sales_heads, today),
         po=po, receipts=[(m["item_code"], m["card_code"] or "", m["last"]) for m in moves],
     )
+    attach_daily(items, own_daily, history, today)
     sources = {
         name: SourceInfo(name, at, len(rows), flags.get(SAP_KINDS[name], True), True)
         for name, (rows, at) in kinds.items()
@@ -455,7 +496,7 @@ async def load(run_id: uuid.UUID | None = None, *, with_cash: bool = True) -> Sn
         id="", taken_at=taken, today=today, items=items, po_lines=po, so_lines=so, sources=sources,
         cash_uzs=cash_uzs, cash_at=cash_at, ap_due=ap_due(ap_rows, today),
         deposits={d["ref"]: float(d["amount_usd"]) for d in deposits}, suppliers=suppliers, whs_names=whs_rows,
-        ar=customer_debt(ar_rows), ap_overdue_usd=ap_overdue(ap_rows, today),
+        ar=customer_debt(ar_rows), ap_overdue_usd=ap_overdue(ap_rows, today), backtest=await _backtest(),
     )
     snap.names = name_index(items)
     return snap

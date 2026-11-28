@@ -68,6 +68,10 @@ class Item:
     omai_aged_value: float | None = None
     omai_dead_value: float | None = None
     omai_flags: list[str] = field(default_factory=list)
+    # AIPRO's own daily sales copy (last 90 days, oldest first) and the usable-stock days — for the forecast method
+    # policy chose by segment (learning.py); empty until AIPRO has collected enough history.
+    daily_sales: list[float] = field(default_factory=list)
+    daily_instock: list[bool] = field(default_factory=list)
 
 
 @dataclass
@@ -117,6 +121,7 @@ class Snapshot:
     # Customer debt (SAP open invoices): CardCode → {name, max_days, overdue: {cur: amt}, total: {cur: amt}}.
     ar: dict[str, dict[str, Any]] = field(default_factory=dict)
     ap_overdue_usd: float = 0.0  # supplier invoices already past due (SAP), USD
+    backtest: dict[str, float] = field(default_factory=dict)  # segment → WAPE of the method in use (newest backtest)
 
 
 @dataclass
@@ -160,6 +165,8 @@ class ItemPlan:
     transfers: list[dict[str, Any]] = field(default_factory=list)  # {from, to, qty}: a warehouse short of firm orders
     expedite: list[dict[str, Any]] = field(default_factory=list)  # {doc_entry, due, qty, card_code}: ask the supplier
     substitutes: list[dict[str, Any]] = field(default_factory=list)  # {code, spare}: policy-approved alternatives
+    method: str = "current"  # the forecast method used (policy forecast_methods by segment)
+    backtest_wape: float | None = None  # that segment's error in the newest backtest (lowers confidence)
 
 
 @dataclass

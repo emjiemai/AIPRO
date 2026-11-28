@@ -73,6 +73,15 @@ def daily_rate(item: Item, policy: Policy) -> Rate:
     xyz, _cv, intermittent = xyz_class(item.weekly_sales)
     if intermittent:
         notes.append("INTERMITTENT")
+    method = (policy.get("forecast_methods") or {}).get("intermittent" if intermittent else xyz)
+    if method and method != "current":
+        if len(item.daily_sales) >= 56:
+            from aipro.learning import series_rate
+
+            rate = series_rate(item.daily_sales, item.daily_instock or None, method, int(policy.get("min_history_days")))
+            notes.append(f"METHOD:{method}")
+        else:
+            notes.append("METHOD_FALLBACK")  # the approved method needs 8 weeks of AIPRO's own history
     if len(item.weekly_sales) >= 4 and statistics.fmean(item.weekly_sales) > 0:
         sigma = statistics.pstdev(item.weekly_sales) / math.sqrt(7)
     else:

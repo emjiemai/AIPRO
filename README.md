@@ -56,6 +56,14 @@ Built to EMJIEM's «AIPRO AI Procurement Agent Build Specification» — details
    analysis again on fresh data first; if a decision moved, the new workbook comes back instead.
 5. `/bekor` cancels.
 
+**The Director's commands** (they work while AIPRO is switched off too):
+
+| Command | What |
+| --- | --- |
+| `/natija` | Business results: forecast error and bias, in-stock share, items out of stock, aged / dead value, days of cover, GMROI, landed-cost variance, supplier on-time, overrides, analysis time — text + `AIPRO_natija.xlsx` (with the backtest) |
+| `/taklif` | AIPRO's proposals with evidence (forecast method, supplier lead time, supplier-code map) — ✅ makes a new policy version, ❌ rejects |
+| `/qoida` | The rules as `AIPRO_qoida_v<N>.xlsx` (lead times, MOQ / pack, landed %, critical items, shelf life, season, substitutes, code map, verified deposits, every other setting). Edit, send it back, see what changes, ✅ saves a new version (the old one stays). A file from an older version is refused |
+
 Open analyses are checked again after every SAP push (up to 14 days) and come back marked «қарорлар ўзгарди» when a
 decision moves.
 
@@ -88,12 +96,15 @@ decision moves.
 | `AIPRO_UPLOAD_ROLES` | empty | Roles besides the Director that may upload (comma-separated mgmg role slugs; `it` never) |
 | `AIPRO_CASH_ROLES` | `moliya` | Who besides the Director sees cash figures |
 | `AIPRO_DIGEST_ENABLED` | `false` | 08:30 items that run out before a new order could arrive → the Director |
+| `AIPRO_LEARNING_ENABLED` | `true` | 06:00 AIPRO's own daily sales copy + forecasts; Sunday backtest + proposals (also while AIPRO is off) |
+| `AIPRO_MEASURES_WEEKLY` | `false` | Monday 09:00 `/natija` to the Director, unasked |
 | `MGMG_READER_URL` | — | mgmg-db as `aipro_reader` |
+| `OMAI_READER_URL` | not set | OMAI's ageing facts (`scripts/omai_reader.sql`) — **not connected** |
 | `ONEC_ODATA_URL` / `ONEC_LOGIN` / `ONEC_PASSWORD` | not set | 1C cash — not connected; empty = cash not verified |
 
 Policy values (lead times, MOQ / pack, freight %, service levels, shelf life…), the supplier-code map and verified
 customer deposits are rows in aipro-db: `aipro_policy` (one JSON per version, newest wins; `policy.py` DEFAULTS
-fill the gaps), `aipro_sku_map`, `aipro_deposits`. Until filled, conservative defaults are used and listed in the
+fill the gaps), `aipro_sku_map`, `aipro_deposits` — edited with `/qoida` (or AIPRO's `/taklif` proposals). Until filled, conservative defaults are used and listed in the
 workbook's Sources_Exceptions sheet.
 
 ## 5. Changing things safely
@@ -111,6 +122,7 @@ never the production token (its webhook belongs to aipro-api).
 
 | Date | Change |
 | --- | --- |
+| 2026-11-28 | **Learning, proposals, rules, results** (spec «Learning must improve measurable decisions», «editable approved policy», «Measure business results»). `learning.py`: AIPRO's own daily sales copy (`aipro_sales_daily`) and its forecasts (`aipro_forecasts`) every morning; Sunday rolling-origin backtest (train 90 days, test 28, no future data; windows > 20 % out of stock skipped) of current / 28-day average / exponential smoothing / Croston-SBA by segment (`aipro_backtests`); a method only proposed when ≥ 5 % better on ≥ 20 windows; policy `forecast_methods` uses it after 8 weeks of own history; the backtest error lowers confidence. `proposals.py` + `/taklif`: forecast-method, lead-time and code-map proposals with evidence, ✅ = new policy version. `rules.py` + `/qoida`: the rules as a workbook round trip, diff shown, ✅ saves (stale files refused). `measures.py` + `/natija` (and `AIPRO_MEASURES_WEEKLY`). Checked end to end on local Postgres. |
 | 2026-11-28 | **Customer debt and OMAI ageing.** Customer debt from SAP's open invoices (`aipro_feed.ar_open`, run the updated `mgmg_reader.sql` again on mgmg-db): a firm order from a customer overdue more than policy `ar_overdue_days` (30) is flagged CUSTOMER_OVERDUE (the order still counts; debt is never cash); Cash_Risk shows those customers' debt per currency and overdue supplier invoices (director / cash roles only). **OMAI ageing — written, not connected:** with `OMAI_READER_URL` (run `scripts/omai_reader.sql` on OMAI's database first) OMAI's expired / damaged own units come off the usable stock and its aged / dead values replace the estimate. Unset = nothing read. |
 | 2026-11-28 | **Existing assets before buying** (spec step 6): stock is kept per warehouse; a warehouse short of its own firm orders before a new order could arrive gets a **transfer** suggestion from a warehouse with spare; open POs due after the first shortage day are named to **ask the supplier for earlier delivery**; policy `substitutes` (item → approved alternatives, `substitute_keep_days`) offers **substitutes** with spare stock. Suggestions only — the need is unchanged. Shown in Stock_Demand (4 new columns) and the Summary («Харид қилишдан олдин»). |
 | 2026-11-28 | **1C not connected** (the owner): `ONEC_*` taken out of render.yaml; the cash check is skipped («cash not verified» in the workbook). The 1C code stays for later. |

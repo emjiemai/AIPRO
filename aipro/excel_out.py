@@ -107,7 +107,7 @@ def _evidence_text(e: dict[str, Any]) -> str:
     if not e:
         return ""
     keys = ("F", "U", "SS", "S", "I", "need", "allocated_before", "rate_per_day", "lead_days", "lead_source", "moq",
-            "pack", "price_source", "map", "abc", "xyz", "stale_sources")
+            "pack", "price_source", "map", "abc", "xyz", "method", "stale_sources", "overdue_customers")
     return ", ".join(f"{k}={e[k]}" for k in keys if k in e)
 
 

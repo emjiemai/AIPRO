@@ -640,11 +640,209 @@ def test_debt_and_omai() -> None:
                and "default_transaction_read_only = on" in sql)
 
 
+def test_learning() -> None:
+    """2026-11-28: learning — AIPRO's own sales copy, the forecast methods, rolling-origin backtests without future
+    data, method choice only when clearly better, confidence from backtest quality."""
+    print("AIPRO — learning")
+    from datetime import datetime, timedelta, timezone
+
+    from aipro import demand, engine, learning, snapshot
+    from aipro import policy as pol
+    from aipro.models import Item, Snapshot, SourceInfo
+
+    lines = [{"ObjType": "13", "DocEntry": 1, "LineNum": 0, "ItemCode": "X", "Quantity": 3, "DocDate": "2026-11-20"},
+             {"ObjType": "13", "DocEntry": 1, "LineNum": 0, "ItemCode": "X", "Quantity": 3, "DocDate": "2026-11-20"},
+             {"ObjType": "14", "DocEntry": 2, "LineNum": 0, "ItemCode": "X", "Quantity": 1, "DocDate": "2026-11-20"},
+             {"ObjType": "13", "DocEntry": 3, "LineNum": 0, "ItemCode": "Y", "Quantity": 2}]
+    check("daily sales copy: a line pushed twice once, credit notes off, the header's date when the line has none",
+          learning.daily_totals(lines, [{"ObjType": "13", "DocEntry": 3, "DocDate": "2026-11-21"}]),
+          {(date(2026, 11, 20), "X"): 2.0, (date(2026, 11, 21), "Y"): 2.0})
+    flat = [2.0] * 120
+    check("every method on a steady 2 a day", [round(learning.series_rate(flat, None, m), 3) for m in learning.METHODS],
+          [2.0, 2.0, 2.0, 1.9])
+    half = [4.0, 0.0] * 30
+    mask = [True, False] * 30
+    check("days out of stock are left out (not zero demand)", learning.series_rate(half, mask, "current"), 4.0)
+    check("an item never in stock has no rate", learning.series_rate([0.0] * 30, [False] * 30, "ma28"), 0.0)
+    jump = {"J": ([0.0] * 90 + [10.0] * 28, None)}
+    bt = learning.backtest(jump)
+    check("no future in the training: a jump after the origin is a full miss for every method",
+          [bt[(m, "all")]["wape"] for m in learning.METHODS], [1.0, 1.0, 1.0, 1.0])
+    out = {"O": ([1.0] * 118, [True] * 90 + [False] * 28)}
+    check("a test window mostly out of stock is skipped", ("current", "all") in learning.backtest(out), False)
+    results = {("current", "X"): {"n": 30, "wape": 0.5}, ("ses", "X"): {"n": 30, "wape": 0.40},
+               ("ma28", "X"): {"n": 30, "wape": 0.49}, ("current", "Z"): {"n": 30, "wape": 0.5},
+               ("ses", "Z"): {"n": 5, "wape": 0.1}, ("current", "Y"): {"n": 30, "wape": 0.5},
+               ("ma28", "Y"): {"n": 30, "wape": 0.48}}
+    check("a method is proposed only when clearly better on enough windows", learning.pick(results, 0.05, 20),
+          {"X": {"method": "ses", "wape": 0.40, "current_wape": 0.5, "n": 30}})
+
+    item = Item("X", on_hand=10, sold_90d=90, in_stock_days_90d=90, weekly_sales=[7] * 12, daily_sales=[1.0] * 28 + [3.0] * 32)
+    r = demand.daily_rate(item, pol.build({"forecast_methods": {"X": "ma28"}}))
+    check("the approved method is used for its segment", (round(r.rate, 3), "METHOD:ma28" in r.notes), (3.0, True))
+    short = Item("X", on_hand=10, sold_90d=90, in_stock_days_90d=90, weekly_sales=[7] * 12, daily_sales=[1.0] * 20)
+    check("…but not before 8 weeks of AIPRO's own history", "METHOD_FALLBACK" in demand.daily_rate(
+        short, pol.build({"forecast_methods": {"X": "ma28"}})).notes, True)
+    check("without an approved method nothing changes", demand.daily_rate(item, pol.build({})).rate, 1.0)
+
+    today = date(2026, 11, 28)
+    now = datetime(2026, 11, 28, 9, tzinfo=timezone.utc)
+    srcs = {n: SourceInfo(n, now) for n in ("sap_stock", "sap_po", "sap_so", "sap_sales", "sap_products")}
+    x = Item("X", on_hand=5, sold_90d=90, sales_value_90d=9000, in_stock_days_90d=90, weekly_sales=[7] * 12)
+    good = engine.plan_item(x, Snapshot("s", now, today, {"X": x}, [], [], srcs, backtest={"X": 0.3}), pol.build({}), "A")
+    bad = engine.plan_item(x, Snapshot("s", now, today, {"X": x}, [], [], srcs, backtest={"X": 1.2}), pol.build({}), "A")
+    check("confidence follows the segment's backtest error", (engine._confidence(good, None, None, [], True),
+                                                              engine._confidence(bad, None, None, [], True)), (0.9, 0.7))
+    items = {"X": Item("X")}
+    rows = [{"day": today - timedelta(days=10), "item_code": "X", "qty": 2}, {"day": today - timedelta(days=1),
+                                                                              "item_code": "X", "qty": 5}]
+    snapshot.attach_daily(items, rows, [(today - timedelta(days=1), "X", 3.0)], today)
+    check("AIPRO's copy starts the day it began (earlier days aren't zero sales)",
+          (len(items["X"].daily_sales), items["X"].daily_sales[0], items["X"].daily_sales[-1],
+           items["X"].daily_instock[-1], items["X"].daily_instock[0]), (10, 2.0, 5.0, True, False))
+
+
+def test_proposals_rules_measures() -> None:
+    """2026-11-28: AIPRO's proposals (with evidence, the Director decides), the rules workbook (/qoida) and the
+    business results (/natija)."""
+    print("AIPRO — proposals, rules, results")
+    import asyncio
+    import io
+    import zipfile
+    from datetime import datetime, timedelta, timezone
+
+    from openpyxl import load_workbook
+
+    from aipro import commands, measures, proposals, rules
+    from aipro import policy as pol
+    from aipro.mapping import name_index
+    from aipro.models import Item, OpenLine, Snapshot, SourceInfo
+
+    check("a proposal changes one key and keeps the rest",
+          proposals.set_path({"a": 1, "lead_days_by_supplier": {"V1": 10}}, "lead_days_by_supplier.V2", 30),
+          {"a": 1, "lead_days_by_supplier": {"V1": 10, "V2": 30}})
+    today = date(2026, 11, 28)
+    po = [OpenLine(i, 0, "X", 1, today + timedelta(days=50), "V9", doc_date=today - timedelta(days=20))
+          for i in range(3)]
+    check("a supplier's open POs far from the policy's lead time → a proposal",
+          [(p_, v) for p_, v, _e in proposals.lead_time_proposals(po, pol.build({}))],
+          [("lead_days_by_supplier.V9", 70)])
+    check("…two lines are not enough evidence", proposals.lead_time_proposals(po[:2], pol.build({})), [])
+    items = {"X1": Item("X1", name="Garmin Fenix 8"), "X2": Item("X2", name="Garmin Venu")}
+    res = [{"reason": "UNKNOWN_SKU", "line": {"code": "ab 1", "name": "Garmin Fenix 8"}}] * 2
+    check("an unknown supplier code seen twice with a unique name → a code-map proposal",
+          [(p_, v["item_code"]) for p_, v, _e in proposals.unit_proposals(res, name_index(items), "S1")],
+          [("sku_map.S1|AB1", "X1")])
+    check("the proposal reads plainly", proposals.describe(
+        {"kind": "forecast_method", "value": "ses", "evidence": {"segment": "X", "wape_new": 0.4, "wape_current": 0.5,
+                                                                 "windows": 30}}).startswith("«X» гуруҳи"), True)
+
+    p0 = pol.build({"lead_days_by_supplier": {"V1": 30}, "substitutes": {"X": ["Y"]}, "critical_items": ["P"],
+                    "season_index": {"*": {"12": 1.4}}, "order_rules": {"X": {"moq": 10, "pack": 5}},
+                    "landed_cost_pct_by_supplier": {"V1": {"freight": 0.05}}, "review_days": 21})
+    sku = [{"supplier": "S1", "supplier_code": "AB1", "item_code": "X", "unit_factor": 6.0}]
+    dep = [{"ref": "Hilton", "amount_usd": 5000.0, "cleared_on": "2026-11-01", "verified_by": "moliya", "note": ""}]
+    content = rules.write(3, p0.values, sku, [dict(dep[0], cleared_on=date(2026, 11, 1))])
+    base, body, sku2, dep2 = rules.read(content)
+    back = pol.build(body).values
+    check("rules workbook round trip: version, policy, code map, deposits",
+          (base, back["lead_days_by_supplier"], back["substitutes"], back["critical_items"], back["season_index"],
+           back["order_rules"], back["landed_cost_pct_by_supplier"]["V1"]["freight"], back["review_days"], sku2, dep2),
+          (3, {"V1": 30}, {"X": ["Y"]}, ["P"], {"*": {"12": 1.4}}, {"X": {"moq": 10.0, "pack": 5.0}}, 0.05, 21, sku,
+           dep))
+    check("…unchanged file → nothing changes", rules.diff(p0.values, body, sku, sku2, dep, dep2),
+          ["Сиёсат: 0 та калит ўзгаради", "Код мослиги: +0, −0, ўзгарган 0", "Мижоз аванслари: +0, −0, ўзгарган 0"])
+    wb = load_workbook(io.BytesIO(content))
+    wb["Созламалар"].append(["no_such_key", "1"])
+    bad = io.BytesIO()
+    wb.save(bad)
+    for label, blob in (("an unknown key", bad.getvalue()), ("not a workbook", b"zz")):
+        try:
+            rules.read(blob)
+            got = "accepted"
+        except rules.RulesFileError:
+            got = "refused"
+        check(f"rules file with {label} is refused", got, "refused")
+    wb = load_workbook(io.BytesIO(content))
+    wb["Мижоз_аванслари"].append(["Hilton", 10, "2026-11-02", "moliya"])
+    dup = io.BytesIO()
+    wb.save(dup)
+    try:
+        rules.read(dup.getvalue())
+        got = "accepted"
+    except rules.RulesFileError as exc:
+        got = "икки марта" in str(exc)
+    check("one deposit written twice is refused (never allocated twice)", got, True)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("[Content_Types].xml", "x")
+        z.writestr("xl/vbaProject.bin", "x")
+    try:
+        rules.read(buf.getvalue())
+        got = "accepted"
+    except rules.RulesFileError:
+        got = "refused"
+    check("a rules file with macros is refused", got, "refused")
+    changed = dict(body, review_days=30)
+    check("the change is shown before saving", rules.diff(p0.values, changed, sku, sku2[:0], dep, dep2)[:2],
+          ["Сиёсат: 1 та калит ўзгаради (review_days)", "Код мослиги: +0, −1, ўзгарган 0"])
+    check_true("only AIPRO_qoida_*.xlsx files are taken as rules", rules.is_rules_file({"file_name": "AIPRO_qoida_v3.xlsx"})
+               and not rules.is_rules_file({"file_name": "order.xlsx"}))
+
+    now = datetime(2026, 11, 28, 9, tzinfo=timezone.utc)
+    srcs = {n: SourceInfo(n, now) for n in ("sap_stock",)}
+    snap = Snapshot("s", now, today, {
+        "A": Item("A", on_hand=10, avg_price=10, sold_90d=90, sales_value_90d=1350, in_stock_days_90d=90,
+                  weekly_sales=[7] * 12, last_price=12, last_price_date=today),
+        "B": Item("B", on_hand=0, sold_90d=9, sales_value_90d=90, in_stock_days_90d=90, weekly_sales=[1] * 12)},
+        [], [], srcs)
+    rows = measures.compute(
+        snap, pol.build({}), forecasts=[{"item_code": "A", "forecast_qty": 30}], actual={"A": 25.0},
+        backtest={("current", "all"): 0.4, ("ma28", "all"): 0.5},
+        history30=[(today - timedelta(days=1), "A", 5.0), (today - timedelta(days=1), "B", 0.0)],
+        approvals=[{"approved_at": datetime(2026, 11, 1), "supplier_codes": ["V1"],
+                    "lines": [{"item_code": "A", "unit_price_usd": 10, "eta": "2026-11-20"}]}],
+        receipts=[{"item_code": "A", "card_code": "V1", "last": date(2026, 11, 18)}],
+        runs=[{"status": "approved", "created_at": now, "analysed_at": now + timedelta(minutes=2)},
+              {"status": "rejected", "created_at": now, "analysed_at": None}], cash_connected=False)
+    got = {k: v for k, v, _n in rows}
+    check("results: forecast error and bias, in-stock share, out of stock now",
+          (got["Прогноз хатоси (WAPE, 28 кун)"], got["Прогноз силжиши (bias)"],
+           got["Омборда бор кунлар улуши (сотиладиган товарлар, 30 кун)"], got["Ҳозир тугаган сотиладиган товарлар"]),
+          ("20%", "+20%", "50%", "1 / 2"))
+    check("results: landed-cost variance, on time, overrides, analysis time, cash N/A without 1C",
+          (got["Landed нарх фарқи (SAP охирги харид − тасдиқланган)"], got["Етказиб берувчилар ўз вақтида"],
+           got["Директор рад этган таҳлиллар"], got["Таҳлил вақти (медиана, дақиқа)"], got["Пул прогнози хатоси"]),
+          ("+20.0%", "100%", "1 / 2", "2.0", "N/A"))
+    wb = load_workbook(io.BytesIO(measures.workbook(rows, [])))
+    check("results workbook", wb.sheetnames, ["Natija", "Backtest"])
+
+    said: list = []
+
+    async def fake_say(chat, text, keyboard=None):
+        said.append(text)
+
+    real = commands._say
+    commands._say = fake_say
+    try:
+        out = asyncio.run(commands.handle_message({"telegram_user_id": 5, "role": "moliya"}, {"text": "/natija"},
+                                                  __import__("uuid").uuid4()))
+        check("only the Director may ask for results / proposals / rules", (out, said[-1]),
+              ("aipro_command_refused", commands.ONLY_DIRECTOR))
+        check("other text isn't a command", asyncio.run(commands.handle_message(
+            {"telegram_user_id": 5, "role": "operatsion_direktor"}, {"text": "salom"}, __import__("uuid").uuid4())),
+              None)
+    finally:
+        commands._say = real
+
+
 def main() -> int:
     test_aipro()
     test_service()
     test_existing_assets()
     test_debt_and_omai()
+    test_learning()
+    test_proposals_rules_measures()
     if FAILURES:
         print(f"\n{len(FAILURES)} check(s) FAILED:")
         for label in FAILURES:

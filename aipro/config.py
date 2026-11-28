@@ -44,6 +44,11 @@ class Settings(BaseSettings):
     aipro_cash_roles: str = "moliya"
     # 08:30 list of items running short, to the Director.
     aipro_digest_enabled: bool = False
+    # Learning (learning.py): AIPRO's own daily sales copy, forecasts, Sunday backtests and proposals. Reads only
+    # what mgmg-db already gives AIPRO; runs while AIPRO is switched off too, so history builds up.
+    aipro_learning_enabled: bool = True
+    # Monday 09:00 business results (measures.py) to the Director, unasked.
+    aipro_measures_weekly: bool = False
 
     # 1C «Бухгалтерия для Узбекистана» on Clobus, OData, read-only — the cash position.
     onec_odata_url: str = ""

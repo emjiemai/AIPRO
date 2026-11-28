@@ -229,6 +229,7 @@ def plan_item(item: Item, snap: Snapshot, policy: Policy, abc: str, *, target: d
     notes += (["TRANSFER_POSSIBLE"] if transfers else []) + (["EXPEDITE_PO"] if expedite else []) + (
         ["SUBSTITUTE_AVAILABLE"] if subs else [])
 
+    method = next((n.split(":", 1)[1] for n in notes if n.startswith("METHOD:")), "current")
     return ItemPlan(
         item_code=item.code, today=today, arrival=arrival, horizon_end=horizon_end, lead_days=lead,
         lead_source=lead_source, rate=rate, sigma=sigma, abc=abc, xyz=r.xyz, intermittent=r.intermittent,
@@ -236,7 +237,8 @@ def plan_item(item: Item, snap: Snapshot, policy: Policy, abc: str, *, target: d
         uncertain_inbound=uncertain, raw_need=max(raw_need, 0.0), shortage_date=shortage_date,
         shortfall_before_arrival=worst_before, days_cover=(S / rate if rate > 0 else None),
         history_days=r.history_days, notes=sorted(set(notes)), transfers=transfers, expedite=expedite,
-        substitutes=subs,
+        substitutes=subs, method=method,
+        backtest_wape=snap.backtest.get("intermittent" if r.intermittent else r.xyz),
     )
 
 
@@ -345,6 +347,8 @@ def _confidence(plan: ItemPlan | None, mapping: Mapping | None, cost: costing.Un
             score -= 0.1
         if "TARGET_BEFORE_LEAD" in plan.notes:
             score -= 0.05
+        if plan.backtest_wape is not None:  # spec: confidence reflects backtest quality, not self-assurance
+            score -= 0.2 if plan.backtest_wape > 1.0 else 0.1 if plan.backtest_wape > 0.6 else 0.0
     if cost is not None:
         if cost.source == "sap_last_purchase":
             score -= 0.05
@@ -467,7 +471,7 @@ def decide_line(line: OrderLine, mapping: Mapping, item: Item | None, plan: Item
         "I": round(plan.I, 2), "need": round(plan.raw_need, 2), "allocated_before": round(already_allocated, 2),
         "rate_per_day": round(plan.rate, 4), "lead_days": plan.lead_days, "lead_source": plan.lead_source,
         "moq": moq, "pack": pack, "price_source": cost.source, "map": mapping.how, "unit_factor": mapping.factor,
-        "abc": plan.abc, "xyz": plan.xyz,
+        "abc": plan.abc, "xyz": plan.xyz, "method": plan.method,
     }
     return out
 

@@ -159,4 +159,7 @@ class TelegramBot:
     async def set_commands(self) -> None:
         await self._call("setMyCommands", {"commands": [
             {"command": "xarid", "description": "Харид буюртмасини таҳлил қилиш (Excel)"},
-            {"command": "bekor", "description": "Бекор қилиш"}]})
+            {"command": "bekor", "description": "Бекор қилиш"},
+            {"command": "natija", "description": "Натижалар (директор)"},
+            {"command": "taklif", "description": "AIPRO таклифлари (директор)"},
+            {"command": "qoida", "description": "Қоидалар (директор)"}]})

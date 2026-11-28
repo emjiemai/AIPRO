@@ -90,12 +90,66 @@ async def recheck(run_id: uuid.UUID) -> dict[str, int]:
     return {"open": len(runs), "checked": len(due), "changed": changed}
 
 
-async def _digest_sent_today() -> bool:
+async def _done_today(action: str) -> bool:
+    """Whether ``action`` succeeded since Tashkent midnight (the day computed here, not by the database's zones)."""
+    from aipro.timeutil import now_local
+
+    midnight = now_local().replace(hour=0, minute=0, second=0, microsecond=0)
     row = await fetch_one(
-        """SELECT 1 AS x FROM aipro_actions WHERE agent = %s AND action = 'aipro_digest' AND status = 'success'
-           AND (occurred_at AT TIME ZONE 'Asia/Tashkent')::date = (now() AT TIME ZONE 'Asia/Tashkent')::date
-           LIMIT 1""", (AGENT,))
+        """SELECT 1 AS x FROM aipro_actions WHERE agent = %s AND action = %s AND status = 'success'
+           AND occurred_at >= %s LIMIT 1""", (AGENT, action, midnight))
     return row is not None
+
+
+async def _digest_sent_today() -> bool:
+    return await _done_today("aipro_digest")
+
+
+async def _once(action: str, job: Any, run_id: uuid.UUID) -> Any:
+    """``job()`` once a day: recorded on success only, so a failed round is tried again in 10 minutes."""
+    if await _done_today(action):
+        return None
+    try:
+        result = await job()
+    except Exception as exc:  # noqa: BLE001
+        log.error("AIPRO {} failed: {}", action, type(exc).__name__)
+        return None
+    await log_action(agent=AGENT, action=action, target_system="postgres", status="success", run_id=run_id,
+                     mode="write", payload=result if isinstance(result, dict) else {"n": result})
+    return result
+
+
+async def learning_round(now: datetime, run_id: uuid.UUID) -> dict[str, Any]:
+    """06:00–09:00 the daily sales copy and forecasts; Sunday 07:00–12:00 the backtest and the proposals; Monday
+    09:00–12:00 the results to the Director (with AIPRO_MEASURES_WEEKLY)."""
+    from aipro import learning, measures, proposals
+
+    out: dict[str, Any] = {}
+    if settings.aipro_learning_enabled and 6 <= now.hour < 9:
+        out["daily"] = await _once("aipro_learning_daily", lambda: learning.daily(now, run_id), run_id)
+    if settings.aipro_learning_enabled and now.weekday() == 6 and 7 <= now.hour < 12:
+        async def weekly() -> dict[str, Any]:
+            result = await learning.run_backtest(now.date())
+            snap = await snapshot.load(run_id, with_cash=False)
+            result["proposals"] = await proposals.weekly(snap, await policy.load())
+            return result
+
+        out["weekly"] = await _once("aipro_learning_weekly", weekly, run_id)
+    if settings.aipro_measures_weekly and now.weekday() == 0 and 9 <= now.hour < 12:
+        async def send() -> int:
+            summary, content = await measures.report(run_id)
+            sent = 0
+            from aipro.telegram import TelegramBot
+
+            async with TelegramBot() as bot:
+                for boss in await mgmg.directors():
+                    await bot.send_file(content, "AIPRO_natija.xlsx", str(boss))
+                    await bot.send_message(summary, chat_id=str(boss))
+                    sent += 1
+            return sent
+
+        out["measures"] = await _once("aipro_measures_weekly", send, run_id)
+    return out
 
 
 async def digest(run_id: uuid.UUID) -> int:
@@ -113,10 +167,14 @@ async def digest(run_id: uuid.UUID) -> int:
 
 async def tick(now: datetime) -> dict[str, Any]:
     """One round of the loop; never raises."""
-    if not settings.aipro_enabled:
-        return {}
     run_id = uuid.uuid4()
     out: dict[str, Any] = {}
+    try:
+        out.update(await learning_round(now, run_id))
+    except Exception as exc:  # noqa: BLE001
+        log.error("AIPRO learning round failed: {}", type(exc).__name__)
+    if not settings.aipro_enabled:
+        return out
     try:
         out["recheck"] = await recheck(run_id)
     except Exception as exc:  # noqa: BLE001

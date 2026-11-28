@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -50,6 +52,14 @@ async def apply_schema() -> None:
     async with pool.connection() as conn:
         await conn.execute("SET lock_timeout = '15s'")
         await conn.execute(SCHEMA.read_text(encoding="utf-8"))
+
+
+@asynccontextmanager
+async def transaction() -> AsyncIterator[Any]:
+    """A cursor inside one transaction: everything in the block commits together or not at all."""
+    pool = await get_pool()
+    async with pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
+        yield cur
 
 
 async def fetch_all(query: str, params: Any = None) -> list[dict[str, Any]]:

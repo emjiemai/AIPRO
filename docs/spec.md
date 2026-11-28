@@ -86,6 +86,12 @@ Over lead time + review interval (horizon): **need = F + U + SS − S − I**, c
   expedite, transfer or customer date).
 * **Rounding:** pack and MOQ only when need > 0; a rounding past `max_coverage_days` is flagged; the need itself past
   it is capped. Shelf life (policy) caps the quantity (FEFO). Phase-out items: firm orders only.
+* **Existing assets first** (step 6, 28.11): stock per warehouse (`Item.by_whs`); `warehouse_transfers` — a warehouse
+  whose firm orders due before the new order's arrival exceed its own stock is covered from warehouses with stock
+  beyond their own such orders; `expedite_lines` — open POs due after the first shortage day (ask for earlier
+  delivery); `substitutes` — policy-approved alternatives with stock beyond their firm orders and
+  `substitute_keep_days` of their own sales. Suggestions only (TRANSFER_POSSIBLE / EXPEDITE_PO /
+  SUBSTITUTE_AVAILABLE); the need is unchanged.
 * **Several lines of one item** share its need in order (SHARED_NEED). Exact duplicate rows → HOLD.
 * **Decisions:** BUY = the request equals the need; ADJUST = recalculated quantity; WAIT = covered by stock or inbound
   (0 + review date); DO NOT ORDER = no demand, excess stock (> 365 days' cover), policy / SAP block, margin below

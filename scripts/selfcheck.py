@@ -506,9 +506,66 @@ def test_service() -> None:
                all(f"'{t}'" in feed.split("aipro_feed.sap_latest(p_tool text)")[1].split("$$;")[0] for t in mgmg.TOOLS))
 
 
+def test_existing_assets() -> None:
+    """2026-11-28: spec step 6 «Use existing assets» — transfers between warehouses, earlier delivery of open POs,
+    approved substitutes; suggestions only, the need itself unchanged."""
+    print("AIPRO — existing assets before buying")
+    import io
+    from datetime import datetime, timedelta, timezone
+
+    from openpyxl import load_workbook
+
+    from aipro import engine, excel_out, snapshot
+    from aipro import policy as pol
+    from aipro.models import Item, Mapping, OpenLine, OrderLine, Snapshot, SourceInfo
+
+    today = date(2026, 11, 28)
+    now = datetime(2026, 11, 28, 9, tzinfo=timezone.utc)
+    x = Item("X", name="Fenix", on_hand=10, by_whs={"01": 2, "05": 8}, sold_90d=0, weekly_sales=[])
+    so = [OpenLine(1, 0, "X", 6, today + timedelta(days=5), "C1", whs="01"),
+          OpenLine(2, 0, "X", 1, today + timedelta(days=5), "C2", whs="05")]
+    moves = engine.warehouse_transfers(x, so, today + timedelta(days=45), today)
+    check("a warehouse short of its firm orders gets stock from one with spare", moves,
+          [{"from": "05", "to": "01", "qty": 4.0}])
+    check("firm orders due after the arrival don't call for a transfer",
+          engine.warehouse_transfers(x, so, today + timedelta(days=3), today), [])
+    check("no warehouse has spare → no transfer", engine.warehouse_transfers(
+        Item("X", on_hand=2, by_whs={"01": 2}), so[:1], today + timedelta(days=45), today), [])
+    po = [OpenLine(9, 0, "X", 5, today + timedelta(days=20), "S1"), OpenLine(8, 0, "X", 3, today + timedelta(days=2), "S1")]
+    check("open POs due after the first shortage day are named for earlier delivery",
+          [e["doc_entry"] for e in engine.expedite_lines(po, today + timedelta(days=5))], [9])
+
+    srcs = {n: SourceInfo(n, now) for n in ("sap_stock", "sap_po", "sap_so", "sap_sales", "sap_products")}
+    y = Item("Y", name="Fenix alt", on_hand=30, sold_90d=0, weekly_sales=[])
+    short = Item("X", name="Fenix", on_hand=1, by_whs={"01": 1}, sold_90d=90, sales_value_90d=9000,
+                 in_stock_days_90d=90, weekly_sales=[7] * 12, last_price=100, suppliers={"S1"})
+    snap = Snapshot("s", now, today, {"X": short, "Y": y}, [], [OpenLine(3, 0, "X", 4, today + timedelta(days=3), "C1",
+                                                                         whs="01")], srcs, whs_names={"01": "Abay"})
+    p = pol.build({"substitutes": {"X": ["Y", "NOPE"]}, "substitute_keep_days": 30})
+    plan = engine.plan_item(short, snap, p, "A")
+    check("an approved substitute with spare stock is offered", [(s["code"], s["spare"]) for s in plan.substitutes],
+          [("Y", 30.0)])
+    no_subs = engine.plan_item(short, snap, pol.build({}), "A")
+    check("…and offering it doesn't change the need", round(plan.raw_need, 6), round(no_subs.raw_need, 6))
+    a = engine.analyse([OrderLine(2, "1", "X", qty=50, price=100, currency="USD")], {2: Mapping("X", how="item_code")},
+                       snap, p, supplier="S1", supplier_codes=["S1"])
+    check_true("the line carries the substitute reason", "SUBSTITUTE_AVAILABLE" in a.results[0].reasons)
+    wb = load_workbook(io.BytesIO(excel_out.write(a, snap, p, show_cash=False)))
+    heads = [c.value for c in wb["Stock_Demand"][1]]
+    row = [c.value for c in wb["Stock_Demand"][2]]
+    check("Stock_Demand shows stock per warehouse and the substitute",
+          (row[heads.index("Омборлар бўйича (яроқли)")], row[heads.index("Ўрнини босувчи")].startswith("Y ")),
+          ("01 (Abay): 1", True))
+    summary = " ".join(str(c.value) for r in wb["Summary"].iter_rows() for c in r if c.value)
+    check_true("the Summary lists what to do before buying", "Харид қилишдан олдин" in summary)
+    body = snapshot.to_body(snap, {"X"})
+    check("per-warehouse stock survives the stored snapshot", snapshot.from_body(body, "s").items["X"].by_whs, {"01": 1})
+
+
 def main() -> int:
     test_aipro()
     test_service()
+    test_existing_assets()
     if FAILURES:
         print(f"\n{len(FAILURES)} check(s) FAILED:")
         for label in FAILURES:

@@ -66,6 +66,10 @@ DEFAULTS: dict[str, Any] = {
     "scenario_low_demand_pct": 0.2,
     "scenario_delay_days": 30,
     "scenario_fx_shock_pct": 0.1,
+    # Substitutes (spec step 6): item code → approved alternative item codes; an alternative is offered only from
+    # its stock beyond its own firm orders and this many days of its own sales.
+    "substitutes": {},
+    "substitute_keep_days": 30,
     # Additional items: at most this many suggested.
     "max_additional_items": 50,
 }

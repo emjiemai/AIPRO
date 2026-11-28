@@ -142,9 +142,46 @@ def stock_rows(a: Analysis, snap: Snapshot, policy: Policy) -> list[list[Any]]:
             "; ".join(f"{d:%d.%m.%Y}: {q:g}" for d, q in inbound) or "—", _r(p.uncertain_inbound), p.lead_days,
             p.lead_source, _r(p.rate, 4), _r(p.rate * 7, 2), _r(p.days_cover, 0), _r(turnover, 1),
             p.shortage_date, _r(p.shortfall_before_arrival), _r(p.raw_need), item.last_receipt,
-            ", ".join(p.notes),
+            whs_text(item, snap), moves_text(p, snap), expedite_text(p), subs_text(p), ", ".join(p.notes),
         ])
     return rows
+
+
+def _whs(code: str, snap: Snapshot) -> str:
+    name = snap.whs_names.get(code, "")
+    return f"{code} ({name})" if name and name != code else code
+
+
+def whs_text(item, snap: Snapshot) -> str:
+    return "; ".join(f"{_whs(w, snap)}: {q:g}" for w, q in sorted(item.by_whs.items()) if q) or "—"
+
+
+def moves_text(p: ItemPlan, snap: Snapshot) -> str:
+    return "; ".join(f"{m['qty']:g} дона {_whs(m['from'], snap)} → {_whs(m['to'], snap)}" for m in p.transfers) or "—"
+
+
+def expedite_text(p: ItemPlan) -> str:
+    return "; ".join(f"PO {e['doc_entry']} ({e['card_code']}): {e['qty']:g} дона, {e['due']} эмас, "
+                     f"{p.shortage_date:%d.%m.%Y} гача" for e in p.expedite) or "—"
+
+
+def subs_text(p: ItemPlan) -> str:
+    return "; ".join(f"{s['code']} {s['name'][:30]}: {s['spare']:g} дона ортиқча" for s in p.substitutes) or "—"
+
+
+def before_buying(a: Analysis, snap: Snapshot) -> list[tuple[str, str]]:
+    """(item, what to do first) — transfers, earlier delivery of open POs, approved substitutes."""
+    out, seen = [], set()
+    for r in a.results:
+        p = r.plan
+        if p is None or r.item_code in seen:
+            continue
+        seen.add(r.item_code)
+        for label, text in (("кўчириш", moves_text(p, snap)), ("тезлаштириш", expedite_text(p)),
+                            ("ўрнини босувчи", subs_text(p))):
+            if text != "—":
+                out.append((r.item_code, f"{label}: {text}"))
+    return out
 
 
 def write(a: Analysis, snap: Snapshot, policy: Policy, *, show_cash: bool, history: list[str] | None = None,
@@ -207,6 +244,14 @@ def write(a: Analysis, snap: Snapshot, policy: Policy, *, show_cash: bool, histo
             ws.cell(row=row, column=2, value=f"{r.plan.shortage_date:%d.%m.%Y} дан {r.plan.shortfall_before_arrival:g} "
                                              f"дона етмайди, буюртма {r.plan.arrival:%d.%m.%Y} да келади — тезлаштириш, "
                                              "кўчириш ёки мижоз санасини келишиш")
+    moves = before_buying(a, snap)
+    if moves:
+        row += 2
+        ws.cell(row=row, column=1, value="Харид қилишдан олдин (мавжуд захира)").font = Font(bold=True)
+        for code, text in moves:
+            row += 1
+            ws.cell(row=row, column=1, value=code)
+            ws.cell(row=row, column=2, value=text)
     row += 2
     ws.cell(row=row, column=1, value="Асосий ўзгаришлар").font = Font(bold=True)
     changes = sorted((r for r in a.results if r.decision != BUY and r.requested_units),
@@ -274,8 +319,9 @@ def write(a: Analysis, snap: Snapshot, policy: Policy, *, show_cash: bool, histo
                 "Эскирган қиймат USD", "Ўлик қиймат USD", "F (мижоз, муддат ичида)", "U (қолган прогноз)",
                 "SS (хавфсизлик)", "I (йўлда, муддат ичида)", "Йўлдаги товар саналари", "Ноаниқ йўлдаги",
                 "Етказиш кунлари", "Етказиш манбаи", "Кунлик сотув", "Ҳафталик сотув", "Қопланиш кунлари",
-                "Айланиш (йилига)", "Тугаш санаси", "Келгунча тақчиллик", "Эҳтиёж", "Охирги кирим", "Изоҳлар"],
-           stock_rows(a, snap, policy), widths=[16, 34, 5, 5, 7] + [11] * 21 + [40],
+                "Айланиш (йилига)", "Тугаш санаси", "Келгунча тақчиллик", "Эҳтиёж", "Охирги кирим",
+                "Омборлар бўйича (яроқли)", "Кўчириш таклифи", "Тезлаштириш (очиқ PO)", "Ўрнини босувчи", "Изоҳлар"],
+           stock_rows(a, snap, policy), widths=[16, 34, 5, 5, 7] + [11] * 21 + [30, 36, 36, 30, 40],
            formats={9: MONEY, 10: MONEY, 23: DATE, 26: DATE})
 
     # ---------------------------------------------------------------- Cash_Risk

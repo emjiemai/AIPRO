@@ -76,6 +76,9 @@ REASONS: dict[str, str] = {
     "TARGET_BEFORE_LEAD": "Сўралган сана одатий етказиш муддатидан олдин",
     "SHARED_NEED": "Бир товар бир нечта қаторда — эҳтиёж бўлинди",
     "OVERDUE_PO": "Кечикган очиқ буюртма йўлдаги товар деб ҳисобланмади",
+    "TRANSFER_POSSIBLE": "Бошқа омбордан кўчириш мумкин (харид қилишдан олдин)",
+    "EXPEDITE_PO": "Очиқ буюртмани тезлаштиришни етказиб берувчидан сўраш",
+    "SUBSTITUTE_AVAILABLE": "Ўрнини босувчи товар бор (сиёсатда тасдиқланган)",
 }
 
 
@@ -216,6 +219,11 @@ def plan_item(item: Item, snap: Snapshot, policy: Policy, abc: str, *, target: d
             raw_need = max(raw_need, cum_dem + SS - S - cum_in)
     if worst_before > 0:
         notes.append("SHORTAGE_BEFORE_ARRIVAL")
+    transfers = warehouse_transfers(item, so_of.get(item.code, []), arrival, today)
+    expedite = expedite_lines(po_of.get(item.code, []), shortage_date) if shortage_date else []
+    subs = substitutes(item, snap, policy) if (worst_before > 0 or raw_need > 0) else []
+    notes += (["TRANSFER_POSSIBLE"] if transfers else []) + (["EXPEDITE_PO"] if expedite else []) + (
+        ["SUBSTITUTE_AVAILABLE"] if subs else [])
 
     return ItemPlan(
         item_code=item.code, today=today, arrival=arrival, horizon_end=horizon_end, lead_days=lead,
@@ -223,8 +231,62 @@ def plan_item(item: Item, snap: Snapshot, policy: Policy, abc: str, *, target: d
         critical=critical, F=F, U=U, SS=SS, S=S, I=I, reserved_beyond=reserved_beyond,
         uncertain_inbound=uncertain, raw_need=max(raw_need, 0.0), shortage_date=shortage_date,
         shortfall_before_arrival=worst_before, days_cover=(S / rate if rate > 0 else None),
-        history_days=r.history_days, notes=sorted(set(notes)),
+        history_days=r.history_days, notes=sorted(set(notes)), transfers=transfers, expedite=expedite,
+        substitutes=subs,
     )
+
+
+def warehouse_transfers(item: Item, so_lines: list, arrival: date, today: date) -> list[dict[str, Any]]:
+    """Warehouses whose own stock can't meet their firm orders due before a new order could arrive, covered from
+    warehouses with stock beyond their own such orders (largest gap first, largest spare first). Pure.
+
+    Only firm orders are counted per warehouse (forecast isn't split by warehouse), so a transfer never takes what a
+    customer already ordered from the giving warehouse. The total need is unchanged — a transfer moves stock, it
+    doesn't add any."""
+    stock = {w: q for w, q in item.by_whs.items() if q > 0}
+    firm: dict[str, float] = {}
+    for so in so_lines:
+        if so.qty > 0 and so.whs and max(so.due or today, today) < arrival:
+            firm[so.whs] = firm.get(so.whs, 0.0) + so.qty
+    short = {w: q - stock.get(w, 0.0) for w, q in firm.items() if q - stock.get(w, 0.0) > 1e-9}
+    spare = {w: q - firm.get(w, 0.0) for w, q in stock.items() if q - firm.get(w, 0.0) > 1e-9}
+    moves = []
+    for to, need in sorted(short.items(), key=lambda kv: (-kv[1], kv[0])):
+        for frm in sorted(spare, key=lambda w: (-spare[w], w)):
+            if need <= 1e-9:
+                break
+            take = min(need, spare[frm])
+            if take <= 1e-9:
+                continue
+            moves.append({"from": frm, "to": to, "qty": round(take, 4)})
+            spare[frm] -= take
+            need -= take
+    return moves
+
+
+def expedite_lines(po_lines: list, shortage_date: date) -> list[dict[str, Any]]:
+    """Open PO lines due after the first shortage day: ask the supplier to deliver earlier. Pure."""
+    return [{"doc_entry": po.doc_entry, "due": po.due.isoformat(), "qty": po.qty, "card_code": po.card_code}
+            for po in sorted(po_lines, key=lambda l: (l.due or date.max, l.doc_entry))
+            if po.qty > 0 and po.due is not None and po.due > shortage_date]
+
+
+def substitutes(item: Item, snap: Snapshot, policy: Policy) -> list[dict[str, Any]]:
+    """The policy's approved alternatives with stock beyond their own firm orders and ``substitute_keep_days`` of
+    their own sales. Pure."""
+    out = []
+    keep_days = float(policy.get("substitute_keep_days"))
+    _po, so_of = _by_item(snap)
+    for code in policy.get("substitutes").get(item.code, []):
+        alt = snap.items.get(code)
+        if alt is None or alt.code == item.code:
+            continue
+        firm = sum(l.qty for l in so_of.get(code, []) if l.qty > 0)
+        rate = demand.daily_rate(alt, policy).rate
+        spare = alt.on_hand - firm - rate * keep_days
+        if spare > 1e-9:
+            out.append({"code": code, "name": alt.name, "spare": round(spare, 2)})
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ rounding

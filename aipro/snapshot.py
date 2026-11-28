@@ -173,6 +173,8 @@ def build_items(products: list[dict[str, Any]], stock: list[dict[str, Any]], sal
             item.faulty += qty
         else:
             item.on_hand += qty
+            if whs:
+                item.by_whs[whs] = item.by_whs.get(whs, 0.0) + qty
         if not item.avg_price and _num(s.get("AvgPrice")):
             item.avg_price = _num(s.get("AvgPrice"))
     for s in sales90:
@@ -233,7 +235,7 @@ def to_body(snap: Snapshot, codes: set[str] | None = None) -> dict[str, Any]:
         "so": [line(l) for l in snap.so_lines if keep(l.item_code)],
         "sources": [dict(s.__dict__) for s in snap.sources.values()],
         "cash_uzs": snap.cash_uzs, "cash_at": snap.cash_at, "ap_due": snap.ap_due, "deposits": snap.deposits,
-        "suppliers": snap.suppliers,
+        "suppliers": snap.suppliers, "whs_names": snap.whs_names,
     }, default=str, sort_keys=True))
 
 
@@ -271,7 +273,7 @@ def from_body(body: dict[str, Any], snap_id: str) -> Snapshot:
         po_lines=[line(x) for x in body["po"]], so_lines=[line(x) for x in body["so"]], sources=sources,
         cash_uzs=body.get("cash_uzs"), cash_at=dt(body.get("cash_at")),
         ap_due=[(d(a), float(b)) for a, b in body.get("ap_due") or []], deposits=body.get("deposits") or {},
-        suppliers=body.get("suppliers") or {},
+        suppliers=body.get("suppliers") or {}, whs_names=body.get("whs_names") or {},
     )
 
 
@@ -367,7 +369,7 @@ async def load(run_id: uuid.UUID | None = None, *, with_cash: bool = True) -> Sn
     snap = Snapshot(
         id="", taken_at=taken, today=today, items=items, po_lines=po, so_lines=so, sources=sources,
         cash_uzs=cash_uzs, cash_at=cash_at, ap_due=ap_due(ap_rows, today),
-        deposits={d["ref"]: float(d["amount_usd"]) for d in deposits}, suppliers=suppliers,
+        deposits={d["ref"]: float(d["amount_usd"]) for d in deposits}, suppliers=suppliers, whs_names=whs_rows,
     )
     snap.names = name_index(items)
     return snap

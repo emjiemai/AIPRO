@@ -61,6 +61,7 @@ class Item:
     last_receipt: date | None = None
     suppliers: set[str] = field(default_factory=set)  # SAP CardCodes that delivered or have it on order
     abc: str = ""  # set from the WHOLE item list when the snapshot is built, so a stored subset keeps it
+    by_whs: dict[str, float] = field(default_factory=dict)  # usable stock per warehouse code (faulty ones out)
 
 
 @dataclass
@@ -106,6 +107,7 @@ class Snapshot:
     deposits: dict[str, float] = field(default_factory=dict)  # verified, cleared customer deposits by ref (USD)
     names: dict[str, str] = field(default_factory=dict)  # name key → item code (unique names only)
     suppliers: dict[str, str] = field(default_factory=dict)  # CardCode → CardName
+    whs_names: dict[str, str] = field(default_factory=dict)  # WhsCode → name
 
 
 @dataclass
@@ -145,6 +147,10 @@ class ItemPlan:
     days_cover: float | None
     history_days: int | None
     notes: list[str] = field(default_factory=list)
+    # Before buying more (spec step 6 «Use existing assets»): suggestions only, never applied by themselves.
+    transfers: list[dict[str, Any]] = field(default_factory=list)  # {from, to, qty}: a warehouse short of firm orders
+    expedite: list[dict[str, Any]] = field(default_factory=list)  # {doc_entry, due, qty, card_code}: ask the supplier
+    substitutes: list[dict[str, Any]] = field(default_factory=list)  # {code, spare}: policy-approved alternatives
 
 
 @dataclass

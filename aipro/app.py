@@ -1,0 +1,150 @@
+"""aipro-api — AIPRO's own service: its Telegram bot's webhook, the 10-minute watch, /health.
+
+    POST /telegram/webhook/{secret}   Telegram → AIPRO's bot (answered 200 at once; the work runs after)
+    GET  /health                      Render's health check
+
+At startup: the schema is applied, the bot's webhook and command list are set (when the public address, token and
+secret are there), and the watch loop starts. Who may use the bot comes from mgmg-db (OPS Manager Bot's
+registrations, read-only): the Director always, other roles only in AIPRO_UPLOAD_ROLES.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import uuid
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+
+from aipro import db, flow, mgmg, watch
+from aipro.config import settings
+from aipro.log import setup_logging
+from aipro.telegram import TelegramBot
+from aipro.timeutil import now_local
+
+log = setup_logging("aipro-api")
+_TASKS: set[asyncio.Task] = set()
+
+NOT_EMPLOYEE = "Бу бот ЭМЖИЕМ ходимлари учун. Аввал OPS Manager Bot орқали рўйхатдан ўтинг."
+NOT_ALLOWED = "AIPRO фақат директор ва рухсат берилган ходимлар учун."
+SWITCHED_OFF = "AIPRO ҳозир ўчирилган."
+HELP = ("📦 <b>AIPRO — харид буюртмаси таҳлили</b>\n/xarid — етказиб берувчининг буюртмасини (Excel) юбориш\n"
+        "/bekor — бекор қилиш")
+
+
+def _keep(coro: Any) -> None:
+    task = asyncio.create_task(coro)
+    _TASKS.add(task)
+    task.add_done_callback(_TASKS.discard)
+
+
+async def _say(chat: int, text: str) -> None:
+    async with TelegramBot() as bot:
+        await bot.send_message(text, chat_id=str(chat))
+
+
+def gate(person: dict[str, Any] | None) -> str | None:
+    """Why this person can't use AIPRO (the text to send), or None when they can. Pure."""
+    if person is None or person.get("status") != "active":
+        return NOT_EMPLOYEE
+    if not flow.may_upload(person):
+        return NOT_ALLOWED
+    if not settings.aipro_enabled:
+        return SWITCHED_OFF
+    return None
+
+
+async def handle_update(update: dict[str, Any]) -> str:
+    """One Telegram update; never raises."""
+    run_id = uuid.uuid4()
+    try:
+        callback = update.get("callback_query")
+        if callback:
+            prefix, _, rest = str(callback.get("data") or "").partition(":")
+            return await flow.handle_callback(prefix, rest, callback, run_id) or "ignored"
+        message = update.get("message") or {}
+        if (message.get("chat") or {}).get("type") != "private" or not (message.get("from") or {}).get("id"):
+            return "ignored"
+        chat = int(message["from"]["id"])
+        person = await mgmg.person(chat)
+        refusal = gate(person)
+        if refusal:
+            await _say(chat, refusal)
+            return "refused"
+        employee = {"telegram_user_id": chat, "role": person["role"], "status": person["status"]}
+        outcome = await flow.handle_message(employee, message, run_id)
+        if outcome is None:
+            await _say(chat, HELP)
+            return "help"
+        return outcome
+    except Exception as exc:  # noqa: BLE001 — Telegram gets its 200 anyway; the log keeps the type only
+        log.error("Update failed: {}", type(exc).__name__)
+        return "failed"
+
+
+async def _watch_loop() -> None:
+    while True:
+        await asyncio.sleep(600)
+        try:
+            await watch.tick(now_local())
+        except Exception as exc:  # noqa: BLE001 — a missed round is retried in 10 minutes
+            log.error("Watch failed: {}", type(exc).__name__)
+
+
+async def _setup() -> None:
+    for attempt in range(5):
+        try:
+            await db.apply_schema()
+            break
+        except Exception as exc:  # noqa: BLE001
+            log.error("Schema apply failed (try {}): {}", attempt + 1, type(exc).__name__)
+            await asyncio.sleep(10 * (attempt + 1))
+    secret = settings.aipro_webhook_secret.get_secret_value()
+    if settings.base_url and secret and settings.aipro_telegram_bot_token.get_secret_value():
+        try:
+            async with TelegramBot() as bot:
+                await bot.set_webhook(f"{settings.base_url}/telegram/webhook/{secret}", secret)
+                await bot.set_commands()
+            log.info("Telegram webhook set")
+        except Exception as exc:  # noqa: BLE001
+            log.error("Telegram webhook not set: {}", type(exc).__name__)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):  # noqa: ANN201
+    _keep(_setup())
+    loop = asyncio.create_task(_watch_loop())
+    yield
+    loop.cancel()
+    await mgmg.close_pool()
+    await db.close_pool()
+
+
+app = FastAPI(title="aipro-api", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.get("/health")
+async def health() -> dict[str, Any]:
+    ok = True
+    try:
+        await db.fetch_one("SELECT 1 AS x")
+    except Exception:  # noqa: BLE001
+        ok = False
+    return {"status": "ok", "database": ok, "enabled": settings.aipro_enabled}
+
+
+@app.post("/telegram/webhook/{secret}")
+async def telegram_webhook(secret: str, request: Request) -> JSONResponse:
+    expected = settings.aipro_webhook_secret.get_secret_value()
+    header = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+    if not expected or not hmac.compare_digest(secret, expected) or not hmac.compare_digest(header, expected):
+        return JSONResponse({"ok": False}, status_code=404)
+    try:
+        update = await request.json()
+    except ValueError:
+        return JSONResponse({"ok": True})
+    _keep(handle_update(update))
+    return JSONResponse({"ok": True})

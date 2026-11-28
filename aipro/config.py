@@ -1,0 +1,58 @@
+"""AIPRO's settings — environment variables (Render: the aipro-api service; locally: .env)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from pydantic import SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+# The Director's role slug in mgmg-agents (integrations/org_bot/roles.py). AIPRO reads people from mgmg-db.
+DIRECTOR_ROLE = "operatsion_direktor"
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=PROJECT_ROOT / ".env", env_file_encoding="utf-8", extra="ignore")
+
+    environment: str = "development"
+    log_level: str = "INFO"
+
+    # AIPRO's own database (aipro-db): runs, snapshots, approvals, policy, the supplier-code map, deposits, its log.
+    database_url: str = ""
+    # mgmg-db, read-only, as aipro_reader (scripts/mgmg_reader.sql): SAP data and who is who. Nothing else.
+    mgmg_reader_url: SecretStr = SecretStr("")
+
+    # AIPRO's own Telegram bot (@BotFather) — never a company bot of mgmg-agents.
+    aipro_telegram_bot_token: SecretStr = SecretStr("")
+    # Telegram's webhook calls /telegram/webhook/<this>; also sent back as X-Telegram-Bot-Api-Secret-Token.
+    aipro_webhook_secret: SecretStr = SecretStr("")
+    # The service's public address; Render sets RENDER_EXTERNAL_URL itself.
+    public_url: str = ""
+    render_external_url: str = ""
+
+    # The switch: off = the bot only says it is off; the loop does nothing.
+    aipro_enabled: bool = False
+    # Who may upload besides the Director (comma-separated mgmg role slugs; «it» is never accepted).
+    aipro_upload_roles: str = ""
+    # Who besides the Director gets the cash figures in the workbook.
+    aipro_cash_roles: str = "moliya"
+    # 08:30 list of items running short, to the Director.
+    aipro_digest_enabled: bool = False
+
+    # 1C «Бухгалтерия для Узбекистана» on Clobus, OData, read-only — the cash position.
+    onec_odata_url: str = ""
+    onec_login: str = ""
+    onec_password: SecretStr = SecretStr("")
+
+    @property
+    def onec_configured(self) -> bool:
+        return bool(self.onec_odata_url.strip() and self.onec_login.strip() and self.onec_password.get_secret_value())
+
+    @property
+    def base_url(self) -> str:
+        return (self.public_url or self.render_external_url).strip().rstrip("/")
+
+
+settings = Settings()

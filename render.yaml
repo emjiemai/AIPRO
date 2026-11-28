@@ -1,204 +1,54 @@
 # ============================================================================
-# Render Blueprint — LOW-COST DEPLOYMENT.
+# Render Blueprint — AIPRO, the procurement agent, as its own service.
 #
-# What it creates:
-#   mgmg-db              PostgreSQL. Declared on the free plan here, which Render
-#                        EXPIRES 30 DAYS after creation unless its instance type
-#                        is changed to a paid plan (adding a payment method to
-#                        the account does not change the plan by itself).
-#   mgmg-api             FastAPI webhook receiver (Admin Bot, OPS Manager Bot,
-#                        SAP gateway pushes, the /f feedback page), starter plan
-#                        (0.5 CPU, 512 MB, always on — switched from free on
-#                        2026-09-28 so a QR scan or a bot message never waits
-#                        for a cold start)
-#   mgmg-morning-agents  cron: CEO daily brief + Lead Agent + receivables alert,
-#                        run back to back (starter, ~$1/mo) — see
-#                        scripts/run_morning_agents.py. One service rather
-#                        than three because Render bills a ~$1/mo minimum PER
-#                        cron service regardless of runtime.
+#   aipro-db    PostgreSQL (basic-256mb, paid — a free database expires after 30 days): AIPRO's own tables only.
+#   aipro-api   FastAPI, starter (always on): AIPRO's own Telegram bot webhook + the 10-minute watch.
 #
-# Cost: Render has no free tier for cron jobs at all (confirmed against
-# docs.render.com/blueprint-spec) — minimum is the "starter" plan, billed
-# per-minute with a ~$1/month minimum per cron service, so the one cron
-# service here runs about $1/month.
+# SAP data and who is who are read from mgmg-db as aipro_reader (scripts/mgmg_reader.sql, read-only) — the gateway
+# PC keeps pushing to mgmg-api only. AIPRO uses its OWN bot (@BotFather), never a company bot of mgmg-agents.
 #
-# n8n is NOT deployed here: it needs a persistent disk, and disks require a
-# paid instance on Render. None of the agents depend on n8n — they talk to
-# SAP, the CRM, Google Sheets and Telegram directly — so it's safe to leave
-# out until you're ready to pay for a disk. Add it back from git history
-# (`git log -- render.yaml`, the n8n block from before this comment was added)
-# when you upgrade.
-#
-# Deploy: push this repo to GitHub, then in the Render dashboard choose
-# New → Blueprint and point it at the repo. Secrets marked `sync: false` are
-# NOT filled in here — Render prompts for each one during setup and stores
-# them in its own secret store, never in this repo.
+# Deploy: Render → New → Blueprint → emjiemai/AIPRO. Values marked `sync: false` are asked once and kept by Render,
+# never in this repo; a blueprint sync never overwrites them.
 # ============================================================================
 
 databases:
-  - name: mgmg-db
-    databaseName: mgmg
-    user: mgmg
-    plan: basic-256mb  # paid (0.1 CPU, 256 MB), matches the dashboard — "free" here would downgrade it on sync
+  - name: aipro-db
+    databaseName: aipro
+    user: aipro
+    plan: basic-256mb
     postgresMajorVersion: 16
 
 services:
-  # ------------------------------------------------------------- api (FastAPI)
   - type: web
-    name: mgmg-api
+    name: aipro-api
     runtime: docker
     dockerfilePath: ./Dockerfile
-    plan: starter  # matches the dashboard (2026-09-28); "free" here would downgrade it on the next sync
+    plan: starter
     healthCheckPath: /health
     envVars:
-      # Every secret lives in exactly one place: the mgmg-shared environment
-      # group, edited from Render's dashboard under "Environment Groups" — not
-      # on this service directly. Both services (this one + the morning cron)
-      # read from that single group, so a value filled in once is picked up
-      # everywhere.
-      - fromGroup: mgmg-shared
       - key: DATABASE_URL
-        fromDatabase:
-          name: mgmg-db
-          property: connectionString
-
-  # n8n intentionally omitted from this blueprint — see the header comment.
-
-  # The 08:00 / 16:00 / 17:00 jobs (mgmg-morning-agents, mgmg-daily-reports, mgmg-report-reminder) were Render cron
-  # services until 2026-11-11 — they now start from mgmg-api's own loop (integrations/api/scheduler.py), each run
-  # claiming its day so nothing runs twice. Delete those three cron services in the Render dashboard (a blueprint
-  # doesn't delete services); while they still exist they simply find the day already claimed, or claim it first.
-
-  # Team cheer (mgmg-team-cheer, 10:00 / 17:35) was removed 2026-10-17 — delete that
-  # service in the Render dashboard too (a blueprint doesn't delete it).
-
-# ----------------------------------------------------------------------------
-# Shared settings for every service. Render prompts for each `sync: false`
-# value once, at blueprint creation, and reuses it across every service in
-# the group — you do not re-enter credentials per service.
-# ----------------------------------------------------------------------------
-envVarGroups:
-  - name: mgmg-shared
-    envVars:
-      - key: TZ
-        value: Asia/Tashkent
+        fromDatabase: { name: aipro-db, property: connectionString }
       - key: ENVIRONMENT
         value: production
-      - key: DRY_RUN
-        value: "false"
-      - key: AGENT_WRITES_ENABLED
-        # Deliberately NOT a static `value:` -- a hardcoded blueprint default
-        # here would get silently re-applied on the next blueprint sync,
-        # wiping out a manual flip to "true" made in the dashboard. sync:
-        # false makes it a one-time-entered, dashboard-owned value that a
-        # blueprint sync never touches again. Defaults to Python's own
-        # `False` (see Settings.agent_writes_enabled) until you set it.
+      - key: TZ
+        value: Asia/Tashkent
+      - key: AIPRO_TELEGRAM_BOT_TOKEN   # AIPRO's own bot (@BotFather)
         sync: false
-      - key: BOTS_FROZEN
-        # Same reasoning as AGENT_WRITES_ENABLED above. In this same
-        # mgmg-shared group, so flipping it once in the dashboard freezes
-        # mgmg-api (both bots' webhooks) AND all three cron agents' sends
-        # (CEO Daily Brief, Receivables, Lead Agent) together -- they read
-        # this same value on their next restart/run. Defaults to `False`
-        # (see Settings.bots_frozen) until you set it.
+      - key: AIPRO_WEBHOOK_SECRET       # generated by Render; Telegram sends it back on every update
+        generateValue: true
+      - key: MGMG_READER_URL            # aipro_reader on mgmg-db (scripts/mgmg_reader.sql), read-only
         sync: false
-      # The SAP gateway (on its own machine, deliberately loopback-only)
-      # pushes here instead of us reaching in -- one secret shared by both
-      # /webhooks/sap-push/{secret} (AR aging) and
-      # /webhooks/sap-gateway-push/{tool}/{secret} (orders/products/
-      # customers/warehouses/inventory/payments). See
-      # scripts/sap-gateway-push/ and integrations/sap/push_handler.py.
-      - key: SAP_PUSH_WEBHOOK_SECRET
+      - key: AIPRO_ENABLED              # true only after the owner's decision #4
         sync: false
-      - key: LEAD_AGENT_ENABLED
-        # true = the Lead Agent runs each morning; false or unset = paused
-        # (see Settings.lead_agent_enabled). Dashboard-owned (sync: false) so a
-        # blueprint sync never flips it back.
+      - key: AIPRO_UPLOAD_ROLES         # empty = the Director only; never «it»
         sync: false
-      - key: PERMISSION_DEPUTY_TELEGRAM_IDS
-        # Comma-separated Telegram user ids who may decide written permission
-        # requests besides the Director (EMJ-SOP-ADM-01 §3 allows a deputy only
-        # with written authority, so this is an explicit list). Empty = the
-        # Director alone decides.
+      - key: AIPRO_CASH_ROLES           # who besides the Director sees cash figures (moliya)
         sync: false
-      - key: DAILY_REPORTS_ENABLED
-        # true = the 16:00 ask and 17:00 reminder go out and the morning brief
-        # names non-reporters; false or unset = paused, nothing is sent (see
-        # Settings.daily_reports_enabled). Same sync: false reasoning as above.
+      - key: AIPRO_DIGEST_ENABLED       # 08:30 items running short, to the Director
         sync: false
-      - key: SERPAPI_API_KEY
-        sync: false
-      - key: TAVILY_API_KEY
-        sync: false
-      - key: OPENROUTER_API_KEY
-        sync: false
-      - key: OPENROUTER_MODEL
-        sync: false  # code default: google/gemini-3.8-flash; a ':free' model will 429 unreliably
-      - key: OPENROUTER_FALLBACK_MODELS
-        sync: false  # code default: google/gemini-3.7-flash; comma-separated, end the chain on cheap PAID capacity
-      - key: GOOGLE_SERVICE_ACCOUNT_JSON
-        sync: false
-      # Verifix attendance (A4), read-only: client credentials made in Verifix
-      # (Администрирование -> Настройки -> Внешние системы -> Клиенты OAuth2
-      # для сервера для компании). Empty = no attendance anywhere. See
-      # docs/agent-specs/11-attendance.md.
-      # Garmin AI bot -> /webhooks/garmin-lead/{secret}; the same value is the
-      # Garmin bot's COMMAND_CENTER_SECRET (integrations/garmin/leads.py).
-      - key: GARMIN_LEADS_SECRET
-        sync: false
-      # BILLZ shop tills, read-only (integrations/billz/): the integration key
-      # from BILLZ -> Настройки -> Компания -> Ключи интеграции.
-      - key: BILLZ_SECRET_TOKEN
-        sync: false
-      # 1C (Бухгалтерия для Узбекистана on Clobus), OData, read-only
-      # (integrations/onec/): the database's .../odata/standard.odata/ address
-      # and the OData service user's login and password.
       - key: ONEC_ODATA_URL
-        sync: false
-      - key: ONEC_LOGIN
+        value: https://clobus.uz/a/acc313/61458/odata/standard.odata/
+      - key: ONEC_LOGIN                 # the same read-only OData user as in mgmg-shared
         sync: false
       - key: ONEC_PASSWORD
-        sync: false
-      - key: VERIFIX_CLIENT_ID
-        sync: false
-      # Or, instead of the client id/secret: a Verifix user's login
-      # ("user@company"), password and the organisation's ID.
-      - key: VERIFIX_LOGIN
-        sync: false
-      - key: VERIFIX_PASSWORD
-        sync: false
-      - key: VERIFIX_FILIAL_ID
-        sync: false
-      - key: VERIFIX_CLIENT_SECRET
-        sync: false
-      - key: GOOGLE_LEADS_SHEET_ID
-        sync: false
-      # Admin Bot (employee access approval) + OPS Manager Bot (AI task
-      # routing) -- see docs/agent-specs/05-org-bot.md. Both are handled by
-      # the always-on mgmg-api web service, not a cron job.
-      - key: ADMIN_BOT_TELEGRAM_BOT_TOKEN
-        sync: false
-      - key: ADMIN_BOT_TELEGRAM_CHAT_ID
-        sync: false
-      - key: ADMIN_BOT_WEBHOOK_SECRET
-        sync: false
-      - key: ADMIN_BOT_ADMIN_USER_ID
-        sync: false  # optional hardening; blank/0 = disabled
-      - key: OPS_MANAGER_BOT_TELEGRAM_BOT_TOKEN
-        sync: false
-      - key: OPS_MANAGER_BOT_WEBHOOK_SECRET
-        sync: false
-      # OPS Manager Bot's own model chain (OpenRouter, same key as above).
-      # sync: false so a blueprint sync never overwrites a dashboard change.
-      - key: OPS_MANAGER_BOT_MODEL
-        sync: false  # code default: google/gemini-3.8-flash
-      - key: OPS_MANAGER_BOT_FALLBACK_MODELS
-        sync: false  # code default: google/gemini-3.7-flash
-      # Encrypted backups for the office computer (integrations/backup/,
-      # scripts/backup/, 2026-10-10). BACKUP_SECRET: a long random string.
-      # BACKUP_PUBLIC_KEY: the owner's GnuPG PUBLIC key (armored text) — the
-      # private key never goes to Render. Either empty = /backup is off.
-      - key: BACKUP_SECRET
-        sync: false
-      - key: BACKUP_PUBLIC_KEY
         sync: false

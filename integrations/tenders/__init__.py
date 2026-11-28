@@ -1,1 +1,0 @@
-"""MGMG Command Center — tenders."""

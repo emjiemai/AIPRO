@@ -1,23 +1,8 @@
 httpx==0.27.2
 pydantic==2.9.2
 pydantic-settings==2.6.1
-python-dotenv==1.0.1
 loguru==0.7.2
 psycopg[binary,pool]==3.2.3
 fastapi==0.115.5
 uvicorn[standard]==0.32.1
-tenacity==9.0.0
-python-dateutil==2.9.0.post0
-python-docx==1.2.0
-qrcode==8.2
-pillow==12.3.0
-pyjwt[crypto]==2.13.0
-# Report images and PDFs (integrations/reports/): HTML templates -> PDF -> PNG
-Jinja2==3.1.6
-weasyprint==70.0
-pypdfium2==5.14.0
-# Excel workbooks (scripts/ap_reconcile.py: supplier debt 1C vs SAP)
 openpyxl==3.1.5
-# The AI documenter's charts (integrations/reports/documenter.py): Vega-Lite drawn offline (Vega + resvg, no browser)
-vl-convert-python==1.9.0.post1
-sqlglot==25.34.1  # the analyst's SQL validator (org_bot/sql_guard.py), pure Python

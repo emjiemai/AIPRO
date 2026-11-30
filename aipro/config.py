@@ -87,6 +87,15 @@ class Settings(BaseSettings):
         return bool(self.onec_odata_url.strip() and self.onec_login.strip() and self.onec_password.get_secret_value())
 
     @property
+    def webhook_token(self) -> str:
+        """What goes into the webhook's path and Telegram's secret header: hex made from AIPRO_WEBHOOK_SECRET. Render
+        generates that as base64 («+ / =»), which Telegram refuses (only A-Z a-z 0-9 _ -) and «/» breaks the path."""
+        import hashlib
+
+        secret = self.aipro_webhook_secret.get_secret_value()
+        return hashlib.sha256(f"aipro-webhook:{secret}".encode()).hexdigest() if secret else ""
+
+    @property
     def base_url(self) -> str:
         return (self.public_url or self.render_external_url).strip().rstrip("/")
 

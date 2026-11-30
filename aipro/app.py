@@ -114,6 +114,7 @@ async def handle_update(update: dict[str, Any]) -> str:
 async def _watch_loop() -> None:
     while True:
         await asyncio.sleep(600)
+        await _ensure_webhook()
         try:
             await watch.tick(now_local())
         except Exception as exc:  # noqa: BLE001 — a missed round is retried in 10 minutes
@@ -128,11 +129,25 @@ async def _setup() -> None:
         except Exception as exc:  # noqa: BLE001
             log.error("Schema apply failed (try {}): {}", attempt + 1, type(exc).__name__)
             await asyncio.sleep(10 * (attempt + 1))
-    secret = settings.aipro_webhook_secret.get_secret_value()
+    await _ensure_webhook()
+
+
+async def _ensure_webhook() -> None:
+    """Sets AIPRO's webhook; checked again every 10 minutes, so a refused or removed one doesn't stay unnoticed. An
+    address that belongs to someone else is never taken over (that bot is used by another service)."""
+    secret = settings.webhook_token
     if settings.base_url and secret and settings.aipro_telegram_bot_token.get_secret_value():
         try:
             async with TelegramBot() as bot:
-                await bot.set_webhook(f"{settings.base_url}/telegram/webhook/{secret}", secret)
+                url = f"{settings.base_url}/telegram/webhook/{secret}"
+                current = str((await bot.webhook_info()).get("url") or "")
+                if current and not current.startswith(settings.base_url + "/"):
+                    _SETUP["webhook"] = "another service's webhook is on this bot"
+                    log.error("This bot has another service's webhook")
+                    return
+                if current == url and _SETUP["webhook"] == "ok":
+                    return
+                await bot.set_webhook(url, secret)
                 await bot.set_commands()
             _SETUP["webhook"] = "ok"
             log.info("Telegram webhook set")
@@ -193,7 +208,7 @@ async def health_check() -> dict[str, Any]:
         async with TelegramBot() as bot:
             info = await bot.webhook_info()
             me = await bot.me()
-        expected = f"{settings.base_url}/telegram/webhook/{settings.aipro_webhook_secret.get_secret_value()}"
+        expected = f"{settings.base_url}/telegram/webhook/{settings.webhook_token}"
         out["telegram"] = {"bot": me.get("username"), "bot_id": me.get("id"), "set_webhook": _SETUP["webhook"],
                            "webhook_ok": info.get("url") == expected, "webhook_set": bool(info.get("url")),
                            "pending_updates": info.get("pending_update_count"),
@@ -205,7 +220,7 @@ async def health_check() -> dict[str, Any]:
 
 @app.post("/telegram/webhook/{secret}")
 async def telegram_webhook(secret: str, request: Request) -> JSONResponse:
-    expected = settings.aipro_webhook_secret.get_secret_value()
+    expected = settings.webhook_token
     header = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
     if not expected or not hmac.compare_digest(secret, expected) or not hmac.compare_digest(header, expected):
         return JSONResponse({"ok": False}, status_code=404)

@@ -479,10 +479,51 @@ def test_service() -> None:
     client = TestClient(api.app)  # no `with`: the startup (database, webhook) doesn't run
     check("webhook: a wrong secret is refused", client.post("/telegram/webhook/nope", json={}).status_code, 404)
     check("webhook: the right path without Telegram's header is refused",
-          client.post("/telegram/webhook/test-secret", json={}).status_code, 404)
+          client.post(f"/telegram/webhook/{settings.webhook_token}", json={}).status_code, 404)
     check("webhook: Telegram's call is taken", client.post(
-        "/telegram/webhook/test-secret", json={"update_id": 1},
-        headers={"X-Telegram-Bot-Api-Secret-Token": "test-secret"}).status_code, 200)
+        f"/telegram/webhook/{settings.webhook_token}", json={"update_id": 1},
+        headers={"X-Telegram-Bot-Api-Secret-Token": settings.webhook_token}).status_code, 200)
+    import base64
+    import re as _re
+
+    from pydantic import SecretStr as _Secret
+
+    kept = settings.aipro_webhook_secret
+    try:
+        bad = 0
+        for i in range(50):  # what Render's generateValue makes: base64 of 32 bytes, always with «=»
+            settings.aipro_webhook_secret = _Secret(base64.b64encode(os.urandom(32)).decode())
+            bad += not _re.fullmatch(r"[A-Za-z0-9_-]{1,256}", settings.webhook_token)
+        check("webhook: Telegram accepts the secret made from any Render-generated value", bad, 0)
+    finally:
+        settings.aipro_webhook_secret = kept
+    check("mgmg-db refusals are named without the address", [mgmg.refusal(u, m) for u, m in (
+        ("x", ""), ("postgresql://a", 'FATAL: password authentication failed for user "aipro_reader"'),
+        ("postgresql://a", "could not translate host name: Name or service not known"),
+        ("postgresql://a", "connection timeout expired"))],
+        ["not a postgresql:// address", "login or password refused", "host not found", "timed out"])
+
+    calls: list = []
+
+    class HookBot:
+        url = "https://someone-else.example/hook"
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): pass
+        async def webhook_info(self): return {"url": self.url}
+        async def set_webhook(self, u, s): calls.append(u)
+        async def set_commands(self): pass
+
+    keep = (api.TelegramBot, settings.public_url, settings.aipro_telegram_bot_token)
+    try:
+        api.TelegramBot, settings.public_url = HookBot, "https://aipro.test"
+        settings.aipro_telegram_bot_token = _Secret("t")
+        asyncio.run(api._ensure_webhook())
+        check("webhook: another service's bot is never taken over", calls, [])
+        HookBot.url = ""
+        asyncio.run(api._ensure_webhook())
+        check("webhook: a missing one is set", calls, [f"https://aipro.test/telegram/webhook/{settings.webhook_token}"])
+    finally:
+        api.TelegramBot, settings.public_url, settings.aipro_telegram_bot_token = keep
 
     long = "\n".join(["x" * 100] * 100)
     parts = telegram.split_message(long)

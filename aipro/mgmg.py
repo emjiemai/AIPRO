@@ -46,6 +46,38 @@ async def close_pool() -> None:
         _pool = None
 
 
+def refusal(url: str, message: str) -> str:
+    """Why mgmg-db can't be reached, as a category — never the address, user or password. Pure."""
+    if not url.strip().startswith(("postgresql://", "postgres://")):
+        return "not a postgresql:// address"
+    m = message.lower()
+    for words, category in ((("password authentication", "28p01"), "login or password refused"),
+                            (("does not exist",), "database or login does not exist"),
+                            (("resolve", "name or service", "getaddrinfo", "no such host"), "host not found"),
+                            (("ssl", "tls"), "ssl refused"), (("too many connections",), "too many connections"),
+                            (("timeout", "timed out"), "timed out"), (("refused",), "connection refused"),
+                            (("permission denied",), "permission denied (run mgmg_reader.sql)"),
+                            (("invalid", "missing \"=\"", "uri"), "address not valid (special characters in password?)")):
+        if any(w in m for w in words):
+            return category
+    return "other"
+
+
+async def probe() -> str:
+    """One direct connection, not through the pool (the pool only ever says PoolTimeout): «ok» or the category."""
+    import psycopg
+
+    url = settings.mgmg_reader_url.get_secret_value()
+    if not url:
+        return "not set"
+    try:
+        async with await psycopg.AsyncConnection.connect(url.strip(), connect_timeout=10, autocommit=True) as conn:
+            await conn.execute("SELECT aipro_feed.sap_latest_push()")
+        return "ok"
+    except Exception as exc:  # noqa: BLE001
+        return refusal(url, str(exc))
+
+
 async def _rows(query: str, params: Any = None) -> list[dict[str, Any]]:
     pool = await _get_pool()
     async with pool.connection(timeout=30) as conn, conn.cursor() as cur:

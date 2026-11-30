@@ -27,6 +27,7 @@ from aipro.timeutil import now_local
 
 log = setup_logging("aipro-api")
 _TASKS: set[asyncio.Task] = set()
+_SETUP: dict[str, str] = {"webhook": "not tried"}  # what Telegram said to setWebhook (its text carries no secret)
 
 NOT_EMPLOYEE = "Бу бот ЭМЖИЕМ ходимлари учун. Аввал OPS Manager Bot орқали рўйхатдан ўтинг."
 NOT_ALLOWED = "AIPRO фақат директор ва рухсат берилган ходимлар учун."
@@ -133,8 +134,10 @@ async def _setup() -> None:
             async with TelegramBot() as bot:
                 await bot.set_webhook(f"{settings.base_url}/telegram/webhook/{secret}", secret)
                 await bot.set_commands()
+            _SETUP["webhook"] = "ok"
             log.info("Telegram webhook set")
         except Exception as exc:  # noqa: BLE001
+            _SETUP["webhook"] = str(exc)[:160] if type(exc).__name__ == "TelegramError" else type(exc).__name__
             log.error("Telegram webhook not set: {}", type(exc).__name__)
 
 
@@ -185,11 +188,14 @@ async def health_check() -> dict[str, Any]:
         out["mgmg_reader"] = "ok"
     except Exception as exc:  # noqa: BLE001
         out["mgmg_reader"] = f"error: {type(exc).__name__}"
+        out["mgmg_reader_why"] = await mgmg.probe()
     try:
         async with TelegramBot() as bot:
             info = await bot.webhook_info()
+            me = await bot.me()
         expected = f"{settings.base_url}/telegram/webhook/{settings.aipro_webhook_secret.get_secret_value()}"
-        out["telegram"] = {"webhook_ok": info.get("url") == expected, "webhook_set": bool(info.get("url")),
+        out["telegram"] = {"bot": me.get("username"), "bot_id": me.get("id"), "set_webhook": _SETUP["webhook"],
+                           "webhook_ok": info.get("url") == expected, "webhook_set": bool(info.get("url")),
                            "pending_updates": info.get("pending_update_count"),
                            "last_error": info.get("last_error_message")}
     except Exception as exc:  # noqa: BLE001

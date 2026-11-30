@@ -32,6 +32,9 @@ async def _get_pool() -> AsyncConnectionPool:
         url = settings.mgmg_reader_url.get_secret_value()
         if not url:
             raise RuntimeError("MGMG_READER_URL is not set")
+        if not url.strip().startswith(("postgresql://", "postgres://")):
+            raise RuntimeError("MGMG_READER_URL is not a database address")  # at once, not after the pool's wait
+        url = url.strip()
         pool = AsyncConnectionPool(url, min_size=0, max_size=2, open=False,
                                    kwargs={"row_factory": dict_row, "autocommit": True})
         await pool.open(wait=False)
@@ -80,7 +83,7 @@ async def probe() -> str:
 
 async def _rows(query: str, params: Any = None) -> list[dict[str, Any]]:
     pool = await _get_pool()
-    async with pool.connection(timeout=30) as conn, conn.cursor() as cur:
+    async with pool.connection(timeout=15) as conn, conn.cursor() as cur:
         await cur.execute(query, params)
         return list(await cur.fetchall())
 

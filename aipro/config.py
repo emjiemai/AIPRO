@@ -38,6 +38,8 @@ class Settings(BaseSettings):
 
     # The switch: off = the bot only says it is off; the loop does nothing.
     aipro_enabled: bool = False
+    # Technical admins by Telegram ID, comma-separated (admin.py): state, switches, access — never company figures.
+    aipro_admin_ids: str = ""
     # Who may upload besides the Director (comma-separated mgmg role slugs; «it» is never accepted).
     aipro_upload_roles: str = ""
     # Who besides the Director gets the cash figures in the workbook.
@@ -85,6 +87,10 @@ class Settings(BaseSettings):
     @property
     def onec_configured(self) -> bool:
         return bool(self.onec_odata_url.strip() and self.onec_login.strip() and self.onec_password.get_secret_value())
+
+    @property
+    def admin_ids(self) -> set[int]:
+        return {int(x) for x in (p.strip() for p in self.aipro_admin_ids.split(",")) if x.isdigit()}
 
     @property
     def webhook_token(self) -> str:

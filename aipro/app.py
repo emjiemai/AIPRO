@@ -19,7 +19,7 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from aipro import commands, db, flow, mgmg, watch
+from aipro import admin, commands, db, flow, mgmg, watch
 from aipro.config import settings
 from aipro.log import setup_logging
 from aipro.telegram import TelegramBot
@@ -67,9 +67,15 @@ async def handle_update(update: dict[str, Any]) -> str:
     """One Telegram update; never raises."""
     run_id = uuid.uuid4()
     try:
+        await admin.ensure_loaded()
+    except Exception as exc:  # noqa: BLE001 — own database down: what needs it fails below and says so
+        log.warning("Switches not read: {}", type(exc).__name__)
+    try:
         callback = update.get("callback_query")
         if callback:
             prefix, _, rest = str(callback.get("data") or "").partition(":")
+            if prefix == admin.PREFIX:
+                return await admin.handle_callback(rest, callback, run_id)
             if prefix == commands.PREFIX:
                 return await commands.handle_callback(prefix, rest, callback, run_id) or "ignored"
             return await flow.handle_callback(prefix, rest, callback, run_id) or "ignored"
@@ -77,22 +83,29 @@ async def handle_update(update: dict[str, Any]) -> str:
         if (message.get("chat") or {}).get("type") != "private" or not (message.get("from") or {}).get("id"):
             return "ignored"
         chat = int(message["from"]["id"])
+        done = await admin.handle_message(chat, message, run_id)  # works before mgmg-db is connected
+        if done is not None:
+            return done
         try:
             person = await mgmg.person(chat)
         except Exception as exc:  # noqa: BLE001 — never silent: the person is told why
             log.error("mgmg-db not readable: {}", type(exc).__name__)
-            await _say(chat, NOT_CONNECTED)
+            await _say(chat, admin.HELP if admin.is_admin(chat) else NOT_CONNECTED)
             return "not_connected"
+        if person is not None:
+            person = {**person, "access": await admin.access_of(chat)}
         if person is not None and person.get("status") == "active":
-            employee = {"telegram_user_id": chat, "role": person["role"], "status": person["status"]}
+            employee = {"telegram_user_id": chat, "role": person["role"], "status": person["status"],
+                        "access": person.get("access")}
             done = await commands.handle_message(employee, message, run_id)  # the Director's, also while off
             if done is not None:
                 return done
         refusal = gate(person)
         if refusal:
-            await _say(chat, refusal)
+            await _say(chat, admin.HELP if admin.is_admin(chat) else refusal)
             return "refused"
-        employee = {"telegram_user_id": chat, "role": person["role"], "status": person["status"]}
+        employee = {"telegram_user_id": chat, "role": person["role"], "status": person["status"],
+                    "access": person.get("access")}
         outcome = await flow.handle_message(employee, message, run_id)
         if outcome is None:
             from aipro import agent
@@ -116,6 +129,7 @@ async def _watch_loop() -> None:
         await asyncio.sleep(600)
         await _ensure_webhook()
         try:
+            await admin.ensure_loaded()  # not read → no round: a switch set to off must never be ignored
             await watch.tick(now_local())
         except Exception as exc:  # noqa: BLE001 — a missed round is retried in 10 minutes
             log.error("Watch failed: {}", type(exc).__name__)

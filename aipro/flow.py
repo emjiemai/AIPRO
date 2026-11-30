@@ -50,8 +50,14 @@ def roles_from(text: str) -> set[str]:
 
 
 def may_upload(employee: dict[str, Any]) -> bool:
+    """The Director always; «it» and a person whose access was taken away never; else a granted person or an allowed
+    role (``access`` comes from admin.person)."""
     role = employee.get("role") or ""
-    return role == DIRECTOR_ROLE or role in roles_from(settings.aipro_upload_roles)
+    if role == DIRECTOR_ROLE:
+        return True
+    if role == "it" or employee.get("access") == "blocked":
+        return False
+    return employee.get("access") == "granted" or role in roles_from(settings.aipro_upload_roles)
 
 
 def sees_cash(role: str) -> bool:
@@ -322,9 +328,12 @@ async def handle_callback(prefix: str, rest: str, callback: dict[str, Any], run_
     action, rid = parts[0], parts[1] if len(parts) > 1 else ""
     arg = parts[2] if len(parts) > 2 else ""
     clicker = (callback.get("from") or {}).get("id")
-    who = await mgmg.person(int(clicker)) if clicker else None
+    from aipro import admin
+
+    who = await admin.person(int(clicker)) if clicker else None
     run = await store.get(rid)
-    if who is None or who.get("status") != "active" or run is None or not settings.aipro_enabled:
+    if (who is None or who.get("status") != "active" or not may_upload(who) or run is None
+            or not settings.aipro_enabled):
         await _answer(callback, "Рухсат йўқ")
         return "aipro_unauthorized"
     if action in ("a", "r"):
@@ -341,7 +350,7 @@ async def handle_callback(prefix: str, rest: str, callback: dict[str, Any], run_
             await store.update(rid, status="rejected", decided_at="now", decided_by=clicker)
             await _answer(callback, "❌ Рад этилди")
             await _edit(callback, _card_text(callback) + "\n❌ Рад этилди", run_id)
-            if run["uploader_telegram_id"] != clicker:
+            if run["uploader_telegram_id"] != clicker and await admin.may_receive(int(run["uploader_telegram_id"])):
                 await _say(run["uploader_telegram_id"], f"❌ Директор AIPRO таҳлилини рад этди: "
                                                         f"{escape(run.get('supplier') or '')}", run_id)
             await log_action(agent=AGENT, action="aipro_rejected", target_system="postgres", status="success",
@@ -438,10 +447,14 @@ async def deliver(run: dict[str, Any], a: Analysis, snap: Snapshot, pol: policy.
 
     note = await ai.explain(a) if ai.enabled() else None  # not connected: None
     name = excel_out.file_name(a)
+    from aipro import admin
+
+    current = None if uploader in directors else await admin.may_receive(int(uploader))
+    first = [uploader] if uploader in directors or current else []  # access taken away since → nothing more
     async with _bot(run_id) as bot:
-        for chat in [uploader] + [d for d in directors if d != uploader]:
+        for chat in first + [d for d in directors if d != uploader]:
             is_director = chat in directors
-            cash = is_director or sees_cash(run.get("uploader_role") or "")
+            cash = is_director or sees_cash((current or {}).get("role") or "")
             content = excel_out.write(a, snap, pol, show_cash=cash, file_name=run.get("file_name") or "")
             await bot.send_file(content, name, str(chat))
             text = summary_text(a, cash, title) + (f"\n🧠 {escape(note)}" if note else "")
@@ -521,7 +534,9 @@ async def approve(rid: str, approver: int, callback: dict[str, Any], run_id: uui
     from aipro import shared
 
     await shared.publish(a, rid, approved=True)
-    if run["uploader_telegram_id"] != approver:
+    from aipro import admin
+
+    if run["uploader_telegram_id"] != approver and await admin.may_receive(int(run["uploader_telegram_id"])):
         await _say(run["uploader_telegram_id"], f"✅ Директор AIPRO таҳлилини тасдиқлади: "
                                                 f"{escape(run.get('supplier') or '')}", run_id)
     await log_action(agent=AGENT, action="aipro_approved", target_system="postgres", status="success", run_id=run_id,

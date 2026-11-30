@@ -1262,6 +1262,86 @@ def test_agent() -> None:
     _ = uuid
 
 
+def test_admin() -> None:
+    """2026-11-30: the technical admin — by Telegram ID, no company figures, can't open access for themself."""
+    print("AIPRO — technical admin")
+    import asyncio
+    import uuid
+
+    from aipro import admin, flow
+    from aipro import app as api
+    from aipro.config import DIRECTOR_ROLE, settings
+
+    keep = (settings.aipro_admin_ids, settings.aipro_upload_roles, settings.aipro_enabled)
+    real_say = (admin._say, admin._panel, api._say)
+    said: list = []
+    panels: list = []
+
+    async def say(chat, text):
+        said.append(text)
+
+    async def panel(chat):
+        panels.append(chat)
+
+    admin._say, admin._panel, api._say = say, panel, say
+    try:
+        settings.aipro_admin_ids = " 555, x, 777 "
+        check("admins are the Telegram IDs in Render", (admin.is_admin(555), admin.is_admin(777), admin.is_admin(1)),
+              (True, True, False))
+        active = {"status": "active", "role": "moliya"}
+        check_true("a registered employee can be given access", admin.grant_refusal(9001, 555, active) is None)
+        check("never: oneself, another admin, IT, the Director, unknown or removed people",
+              [admin.grant_refusal(t, 555, p) is not None for t, p in (
+                  (555, active), (777, active), (9002, {"status": "active", "role": "it"}),
+                  (9003, {"status": "active", "role": DIRECTOR_ROLE}), (9004, None),
+                  (9005, {"status": "revoked", "role": "moliya"}))], [True] * 6)
+        settings.aipro_upload_roles = "garmin_manager,it"
+        check("who may see answers: granted yes, taken away no (even with the role), IT never (even granted)",
+              [flow.may_upload(p) for p in (
+                  {"role": "ombor", "access": "granted"}, {"role": "ombor"}, {"role": "garmin_manager"},
+                  {"role": "garmin_manager", "access": "blocked"}, {"role": "it", "access": "granted"}, {"role": "it"},
+                  {"role": DIRECTOR_ROLE, "access": "blocked"})], [True, False, True, False, False, False, True])
+
+        def send(uid, text):
+            return asyncio.run(api.handle_update({"message": {"chat": {"type": "private", "id": uid},
+                                                              "from": {"id": uid}, "text": text}}))
+
+        check("/id answers anyone with their own number, before anything is connected",
+              (send(42, "/id"), said[-1]), ("id", "Сизнинг Telegram рақамингиз: <code>42</code>"))
+        check("/admin works for an admin before mgmg-db is connected", (send(555, "/admin"), panels), ("admin_panel", [555]))
+        check("…and is refused to anyone else", (send(42, "/admin"), len(panels)), ("admin_refused", 1))
+        check("an admin isn't let into the analysis by being an admin", send(555, "/xarid"), "not_connected")
+        check("a grant without a readable staff list changes nothing", (send(555, "/ruxsat 900100"), said[-1]),
+              ("admin_grant", admin.NO_DIRECTOR))
+        check("a bad number is asked again", send(555, "/ruxsat abc"), "admin_bad_id")
+        text = admin.panel_text({"commit": "abc", "database": "ok", "mgmg_reader": "error: X",
+                                 "mgmg_reader_why": "login or password refused", "telegram": {"webhook_ok": True},
+                                 "ai_key_set": False}, [{"action": "aipro_analysed", "n": 2}])
+        check_true("the panel says what is connected and counts errors, nothing else",
+                   "login or password refused" in text and "aipro_analysed — 2" in text and "$" not in text)
+
+        acks: list = []
+
+        class AckBot:
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): pass
+            async def answer_callback(self, cid, text): acks.append(text)
+
+        real_bot, admin.TelegramBot = admin.TelegramBot, AckBot
+        try:
+            before = settings.aipro_enabled
+            out = asyncio.run(api.handle_update({"callback_query": {"id": "q", "data": "aia:s:enabled:1",
+                                                                    "from": {"id": 42}, "message": {}}}))
+            check("a stranger's press on the admin's button changes nothing", (out, settings.aipro_enabled),
+                  ("admin_unauthorized", before))
+        finally:
+            admin.TelegramBot = real_bot
+        _ = uuid
+    finally:
+        settings.aipro_admin_ids, settings.aipro_upload_roles, settings.aipro_enabled = keep
+        admin._say, admin._panel, api._say = real_say
+
+
 def main() -> int:
     test_aipro()
     test_service()
@@ -1273,6 +1353,7 @@ def main() -> int:
     test_files_suppliers_shared()
     test_analogues_swot()
     test_agent()
+    test_admin()
     if FAILURES:
         print(f"\n{len(FAILURES)} check(s) FAILED:")
         for label in FAILURES:

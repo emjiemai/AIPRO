@@ -257,3 +257,18 @@ CREATE TABLE IF NOT EXISTS aipro_outbox (
     payload     JSONB        NOT NULL,
     dedupe_key  TEXT         NOT NULL UNIQUE
 );
+
+-- Technical admin (admin.py, 30.11.2026): switches set from the bot (override Render's settings) and the access given
+-- to or taken from one person. No figures here.
+CREATE TABLE IF NOT EXISTS aipro_switches (
+    key     TEXT         PRIMARY KEY,
+    value   BOOLEAN      NOT NULL,
+    set_by  BIGINT       NOT NULL,
+    set_at  TIMESTAMPTZ  NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS aipro_access (
+    telegram_user_id  BIGINT       PRIMARY KEY,
+    status            TEXT         NOT NULL CHECK (status IN ('granted', 'blocked')),
+    set_by            BIGINT       NOT NULL,
+    set_at            TIMESTAMPTZ  NOT NULL DEFAULT now()
+);

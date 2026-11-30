@@ -40,6 +40,8 @@ services:
         sync: false
       - key: AIPRO_ENABLED              # true only after the owner's decision #4
         sync: false
+      - key: AIPRO_ADMIN_IDS            # technical admins' Telegram IDs (the bot answers /id); no company figures
+        sync: false
       - key: AIPRO_UPLOAD_ROLES         # empty = the Director only; never «it»
         sync: false
       - key: AIPRO_CASH_ROLES           # who besides the Director sees cash figures (moliya)

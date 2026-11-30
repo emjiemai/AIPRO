@@ -157,11 +157,18 @@ async def handle_callback(prefix: str, rest: str, callback: dict[str, Any], run_
 
     clicker = (callback.get("from") or {}).get("id")
     who = await mgmg.person(int(clicker)) if clicker else None
+    director = who is not None and who.get("status") == "active" and who.get("role") == DIRECTOR_ROLE
+    action, _, arg = rest.partition(":")
+    permitted = director
+    if not director and action in ("sy", "sn") and who is not None and who.get("status") == "active":
+        from aipro import admin
+        from aipro.flow import may_upload
+
+        permitted = may_upload({**who, "access": await admin.access_of(int(clicker))})  # their own data file only
     async with TelegramBot() as bot:
-        if who is None or who.get("status") != "active" or who.get("role") != DIRECTOR_ROLE:
+        if not permitted:
             await bot.answer_callback(callback.get("id", ""), ONLY_DIRECTOR)
             return "aipro_unauthorized"
-        action, _, arg = rest.partition(":")
         message = callback.get("message") or {}
         chat, mid = str((message.get("chat") or {}).get("id")), message.get("message_id")
         if action in ("y", "n") and arg.isdigit():
@@ -179,8 +186,12 @@ async def handle_callback(prefix: str, rest: str, callback: dict[str, Any], run_
         if action in ("sy", "sn"):
             from aipro import sources
 
-            status = await sources.decide(arg, action == "sy", int(clicker))
-            note = {"saved": "✅ Сақланди", "cancelled": "❌ Бекор қилинди"}.get(status, "Ёпилган")
+            status = await sources.decide(arg, action == "sy", int(clicker), director)
+            note = {"saved": "✅ Сақланди", "cancelled": "❌ Бекор қилинди",
+                    "not_yours": "Бу файлни бошқа одам юборган"}.get(status, "Ёпилган")
+            if status in ("not_yours", "missing"):
+                await bot.answer_callback(callback.get("id", ""), note)
+                return f"aipro_source_{status}"
             await bot.answer_callback(callback.get("id", ""), note)
             await bot.edit_message(chat, mid, escape(message.get("text") or "") + f"\n{note}",
                                    reply_markup={"inline_keyboard": []})

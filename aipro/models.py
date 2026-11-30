@@ -72,6 +72,11 @@ class Item:
     # policy chose by segment (learning.py); empty until AIPRO has collected enough history.
     daily_sales: list[float] = field(default_factory=list)
     daily_instock: list[bool] = field(default_factory=list)
+    sold_by_whs: dict[str, float] = field(default_factory=dict)  # 90-day net sales per warehouse (its forecast share)
+    one_off_90d: float = 0.0  # units of accepted one-off project sales inside the 90 days (not recurring demand)
+    promo_sold: float = 0.0  # units sold on promotion days AIPRO has daily sales for, and how many such days
+    promo_days: int = 0
+    promo_uncovered: bool = False  # a promotion inside the 90 days without daily sales: flagged, not corrected
 
 
 @dataclass
@@ -129,6 +134,8 @@ class Snapshot:
     quotes: list[dict[str, Any]] = field(default_factory=list)
     freight: list[dict[str, Any]] = field(default_factory=list)
     pipeline: list[dict[str, Any]] = field(default_factory=list)
+    promotions: list[dict[str, Any]] = field(default_factory=list)  # {item_code, start, end, uplift}
+    ap_overdue_by: dict[str, float] = field(default_factory=dict)  # CardCode → overdue supplier invoices, USD
 
 
 @dataclass
@@ -227,3 +234,4 @@ class Analysis:
     scenarios: list[dict[str, Any]]
     exceptions: list[str]
     assumptions: list[str]
+    mix: dict[str, Any] = field(default_factory=dict)  # the best split of the whole order over suppliers (a suggestion)

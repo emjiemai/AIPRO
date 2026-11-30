@@ -188,7 +188,7 @@ def before_buying(a: Analysis, snap: Snapshot) -> list[tuple[str, str]]:
     return out
 
 
-def logistics_rows(a: Analysis, snap: Snapshot) -> list[list[Any]]:
+def logistics_rows(a: Analysis, snap: Snapshot, policy: Policy) -> list[list[Any]]:
     """Valid freight options for this supplier (and «*»): arrival by mode against the earliest customer date."""
     from datetime import timedelta
 
@@ -200,13 +200,29 @@ def logistics_rows(a: Analysis, snap: Snapshot) -> list[list[Any]]:
     for f in sorted(snap.freight, key=lambda f: (f["transit_days"], f["mode"])):
         if f["supplier"] not in codes:
             continue
-        eta = a.today + timedelta(days=int(f["transit_days"]))
+        stages, known = stage_days(policy, a.supplier_codes)
+        transit = int(f["transit_days"])
+        eta = a.today + timedelta(days=stages + transit)
+        delay = int(transit * float(policy.get("transit_delay_pct").get(f["mode"]) or 0) + 0.999)
+        worst = eta + timedelta(days=delay)
         cost = (f"{f['pct']:.1%}" if f.get("pct") is not None else "") + (
             f" ${f['per_unit']:g}/дона" if f.get("per_unit") is not None else "")
         rows.append([f["supplier"], f["mode"], f.get("route") or "", f["transit_days"], eta, cost.strip(),
                      f.get("valid_until") or "—",
-                     "—" if deadline is None else ("кечикади" if eta > deadline else f"{deadline:%d.%m.%Y} гача")])
+                     "—" if deadline is None else (
+                         "кечикади" if eta > deadline else "кечикиши мумкин" if worst > deadline
+                         else f"{deadline:%d.%m.%Y} гача"),
+                     worst if delay else "—", f"{stages} кун" if known else "номаълум (фақат йўл)"])
     return rows
+
+
+def stage_days(policy: Policy, codes: list[str]) -> tuple[int, bool]:
+    """(days before and after transport — production, booking, customs, local; whether anyone entered them)."""
+    table = policy.get("stage_days")
+    rule = next((table[c] for c in codes if c in table), table.get("*"))
+    if not rule:
+        return 0, False
+    return int(sum(float(v or 0) for v in rule.values())), True
 
 
 def _money(by_cur: dict[str, float]) -> str:
@@ -294,6 +310,17 @@ def write(a: Analysis, snap: Snapshot, policy: Policy, *, show_cash: bool, histo
             row += 1
             ws.cell(row=row, column=1, value=code)
             ws.cell(row=row, column=2, value=text)
+    if a.mix:
+        row += 2
+        ws.cell(row=row, column=1, value="Бутун буюртма бўйича тақсимот (тавсия, қўлланмаган)").font = Font(bold=True)
+        row += 1
+        base = a.mix.get("base_cost_usd")
+        ws.cell(row=row, column=2, value=f"${a.mix['cost_usd']:,.0f}, кечикадиган қатор {a.mix['late']}" + (
+            f" (ҳозиргиси ${base:,.0f}, кечикадиган {a.mix['base_late']})" if base is not None else ""))
+        for card, codes in sorted(a.mix["split"].items()):
+            row += 1
+            ws.cell(row=row, column=1, value=f"{card} {snap.suppliers.get(card, '')}".strip())
+            ws.cell(row=row, column=2, value=", ".join(codes))
     moves = before_buying(a, snap)
     if moves:
         row += 2
@@ -408,6 +435,11 @@ def write(a: Analysis, snap: Snapshot, policy: Policy, *, show_cash: bool, histo
         row += 1
         ws.cell(row=row, column=1, value="Етказиб берувчилар: муддати ўтган тўловлар (SAP, USD)").font = Font(bold=True)
         ws.cell(row=row, column=2, value=round(snap.ap_overdue_usd, 2))
+        for card in a.supplier_codes:
+            if snap.ap_overdue_by.get(card):
+                row += 1
+                ws.cell(row=row, column=1, value=f"⚠️ Шу етказиб берувчига муддати ўтган қарз ({card}, USD)")
+                ws.cell(row=row, column=2, value=snap.ap_overdue_by[card])
         credit = policy.get("supplier_credit_usd")
         if credit:
             row += 1
@@ -439,11 +471,12 @@ def write(a: Analysis, snap: Snapshot, policy: Policy, *, show_cash: bool, histo
     else:
         ws.cell(row=1, column=1, value="Пул, аванс ва қарз маълумоти фақат директор ва молия учун — бу нусхада йўқ.")
         row = 3
-    logistics = logistics_rows(a, snap)
+    logistics = logistics_rows(a, snap, policy)
     if logistics:
         ws.cell(row=row, column=1, value="Логистика танлови (фрахт файли)").font = Font(bold=True)
         row = _table(ws, ["Етказиб берувчи", "Транспорт", "Йўналиш", "Транзит кун", "Келиши мумкин", "Харажат",
-                          "Амал қилади", "Мижоз санаси"], logistics, start_row=row + 1, formats={5: DATE})
+                          "Амал қилади", "Мижоз санаси", "Энг кеч", "Ишлаб чиқариш + расмийлаштириш"], logistics,
+                     start_row=row + 1, formats={5: DATE, 9: DATE})
         row += 1
     ws.cell(row=row, column=1, value="Сценарийлар").font = Font(bold=True)
     sc_headers = ["Сценарий", "Тавсия дона", "Тавсия USD", "HOLD", "Тақчиллик"] + (

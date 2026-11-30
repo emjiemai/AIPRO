@@ -117,11 +117,16 @@ def in_stock_days(history: list[tuple[date, str, float]], faulty_whs: set[str], 
 
 def weekly_sales(lines: list[dict[str, Any]], headers: list[dict[str, Any]], today: date,
                  weeks: int = 6) -> dict[str, list[float]]:
-    """Net quantity per item per week (oldest first) from SAP sales lines; credit notes (ObjType 14) negative.
-    A line pushed twice counts once."""
+    """Net quantity per item per COMPLETE week the feed covers (oldest first; today left out), credit notes negative,
+    a line pushed twice once. The feed is short (SAP pushes ~14 days): weeks it doesn't reach are unknown, never zero —
+    counting them as zero made every item look intermittent and inflated safety stock (found 30.11.2026). Key "" =
+    the zeros of an item without sales in those weeks."""
     when = {(str(h.get("ObjType") or "13"), _int(h.get("DocEntry"))): _day(h.get("DocDate")) for h in headers}
     seen: set[tuple[str, int, int]] = set()
-    out: dict[str, list[float]] = {}
+    days = [d for d in (_day(r.get("DocDate")) or when.get((str(r.get("ObjType") or "13"), _int(r.get("DocEntry"))))
+                        for r in lines) if d is not None and d < today]
+    weeks = min(weeks, (today - min(days)).days // 7) if days else 0
+    out: dict[str, list[float]] = {"": [0.0] * weeks}
     for r in lines:
         obj, entry, num = str(r.get("ObjType") or "13"), _int(r.get("DocEntry")), _int(r.get("LineNum"))
         if (obj, entry, num) in seen:
@@ -131,7 +136,7 @@ def weekly_sales(lines: list[dict[str, Any]], headers: list[dict[str, Any]], tod
         day = _day(r.get("DocDate")) or when.get((obj, entry))
         if not code or day is None:
             continue
-        age = (today - day).days
+        age = (today - day).days - 1  # yesterday = 0: today isn't over
         if age < 0 or age >= weeks * 7:
             continue
         idx = weeks - 1 - age // 7
@@ -181,10 +186,13 @@ def build_items(products: list[dict[str, Any]], stock: list[dict[str, Any]], sal
         item = items.get(str(s.get("ItemCode") or "").strip())
         if item is not None:
             item.sold_90d += _num(s.get("Quantity"))
+            whs = str(s.get("WhsCode") or "")
+            if whs:
+                item.sold_by_whs[whs] = item.sold_by_whs.get(whs, 0.0) + _num(s.get("Quantity"))
             item.sales_value_90d += _num(s.get("LineTotal"))
     for code, item in items.items():
         item.in_stock_days_90d = None if stock_days is None else stock_days.get(code, stock_days[""])
-        item.weekly_sales = weekly.get(code, [])
+        item.weekly_sales = list(weekly.get(code, weekly.get("", [])))
         item.sales_value_90d = max(item.sales_value_90d, 0.0)
     for line in po:
         if line.item_code in items and line.card_code:
@@ -211,6 +219,83 @@ def ap_overdue(rows: list[dict[str, Any]], today: date) -> float:
         if balance > 0 and due is not None and due < today:
             total += balance
     return round(total, 2)
+
+
+def ap_overdue_by(rows: list[dict[str, Any]], today: date) -> dict[str, float]:
+    """The same per supplier (CardCode). Pure."""
+    out: dict[str, float] = {}
+    for r in rows:
+        card, due = str(r.get("CardCode") or ""), _day(r.get("DocDueDate"))
+        balance = _num(r.get("DocTotal")) - _num(r.get("PaidToDate"))
+        if card and balance > 0 and due is not None and due < today:
+            out[card] = round(out.get(card, 0.0) + balance, 2)
+    return out
+
+
+def one_off_candidates(lines: list[dict[str, Any]], headers: list[dict[str, Any]], items: dict[str, Item], share: float,
+                       min_qty: float) -> list[tuple[str, dict[str, Any]]]:
+    """Single invoice lines so big against the item's 90 days that they look like a project, not recurring demand:
+    (key, {item, day, qty, share}). Returns are ignored. Pure."""
+    when = {(str(h.get("ObjType") or "13"), _int(h.get("DocEntry"))): _day(h.get("DocDate")) for h in headers}
+    out, seen = [], set()
+    for r in lines:
+        obj, entry, num = str(r.get("ObjType") or "13"), _int(r.get("DocEntry")), _int(r.get("LineNum"))
+        code, qty = str(r.get("ItemCode") or "").strip(), _num(r.get("Quantity"))
+        item, day = items.get(code), _day(r.get("DocDate")) or when.get((obj, entry))
+        if obj != "13" or (entry, num) in seen or item is None or day is None or qty < min_qty or item.sold_90d <= 0:
+            continue
+        seen.add((entry, num))
+        if qty >= share * item.sold_90d:
+            out.append((f"{entry}-{num}", {"item": code, "day": day.isoformat(), "qty": qty,
+                                           "share": round(qty / item.sold_90d, 2)}))
+    return out
+
+
+def apply_one_offs(items: dict[str, Item], accepted: dict[str, Any], today: date, days: int = 90) -> None:
+    """Accepted one-off sales of the last 90 days: off the recurring demand, and off AIPRO's daily copy. Pure."""
+    for rule in accepted.values():
+        item, day = items.get(str(rule.get("item"))), _day(rule.get("day"))
+        if item is None or day is None or not 0 < (today - day).days <= days:
+            continue
+        qty = max(_num(rule.get("qty")), 0.0)
+        item.one_off_90d += qty
+        i = len(item.daily_sales) - (today - day).days
+        if 0 <= i < len(item.daily_sales):
+            item.daily_sales[i] = max(item.daily_sales[i] - qty, 0.0)
+
+
+def apply_promotions(items: dict[str, Item], promos: list[dict[str, Any]], today: date, days: int = 90) -> None:
+    """Past promotion days are left out of the base demand when AIPRO has their daily sales, else only flagged. Pure."""
+    by_item: dict[str, set[date]] = {}
+    for p in promos:
+        start, end = _day(p["start"]), _day(p["end"])
+        for k in range((end - start).days + 1):
+            by_item.setdefault(p["item_code"], set()).add(start + timedelta(days=k))
+    for code, all_days in by_item.items():
+        item = items.get(code)
+        past = [d for d in all_days if 0 < (today - d).days <= days]
+        if item is None or not past:
+            continue
+        n = len(item.daily_sales)
+        if any((today - d).days > n for d in past):
+            item.promo_uncovered = True
+            continue
+        if not item.daily_instock:
+            item.daily_instock = [True] * n
+        for d in past:
+            i = n - (today - d).days
+            item.promo_sold += max(item.daily_sales[i], 0.0)
+            item.promo_days += 1 if item.daily_instock[i] else 0
+            item.daily_instock[i] = False  # not a normal day for the other methods either
+
+
+def weekly_from_daily(items: dict[str, Item], min_weeks: int = 4, max_weeks: int = 12) -> None:
+    """Variability from AIPRO's own daily copy once it holds at least four complete weeks (the feed is too short)."""
+    for item in items.values():
+        weeks = min(len(item.daily_sales) // 7, max_weeks)
+        if weeks >= min_weeks:
+            tail = item.daily_sales[-weeks * 7:]
+            item.weekly_sales = [max(sum(tail[k * 7:k * 7 + 7]), 0.0) for k in range(weeks)]
 
 
 def customer_debt(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -289,7 +374,8 @@ def to_body(snap: Snapshot, codes: set[str] | None = None) -> dict[str, Any]:
         "cash_uzs": snap.cash_uzs, "cash_at": snap.cash_at, "ap_due": snap.ap_due, "deposits": snap.deposits,
         "suppliers": snap.suppliers, "whs_names": snap.whs_names,
         "ar": {c: v for c, v in snap.ar.items() if c in {l.card_code for l in snap.so_lines if keep(l.item_code)}},
-        "ap_overdue_usd": snap.ap_overdue_usd, "backtest": snap.backtest, "onec_balances": snap.onec_balances,
+        "ap_overdue_usd": snap.ap_overdue_usd, "ap_overdue_by": snap.ap_overdue_by,
+        "promotions": [p for p in snap.promotions if keep(p["item_code"])], "backtest": snap.backtest, "onec_balances": snap.onec_balances,
         "fx_rates": snap.fx_rates, "quotes": [q for q in snap.quotes if keep(q["item_code"])],
         "freight": snap.freight, "pipeline": [p for p in snap.pipeline if keep(p["item_code"])],
     }, default=str, sort_keys=True))
@@ -330,7 +416,8 @@ def from_body(body: dict[str, Any], snap_id: str) -> Snapshot:
         cash_uzs=body.get("cash_uzs"), cash_at=dt(body.get("cash_at")),
         ap_due=[(d(a), float(b)) for a, b in body.get("ap_due") or []], deposits=body.get("deposits") or {},
         suppliers=body.get("suppliers") or {}, whs_names=body.get("whs_names") or {}, ar=body.get("ar") or {},
-        ap_overdue_usd=float(body.get("ap_overdue_usd") or 0.0), backtest=body.get("backtest") or {},
+        ap_overdue_usd=float(body.get("ap_overdue_usd") or 0.0), ap_overdue_by=body.get("ap_overdue_by") or {},
+        promotions=body.get("promotions") or [], backtest=body.get("backtest") or {},
         onec_balances=body.get("onec_balances") or {}, fx_rates=body.get("fx_rates") or {},
         quotes=body.get("quotes") or [], freight=body.get("freight") or [], pipeline=body.get("pipeline") or [],
     )
@@ -502,15 +589,21 @@ async def load(run_id: uuid.UUID | None = None, *, with_cash: bool = True) -> Sn
         cash_uzs=cash_uzs, cash_at=cash_at, ap_due=ap_due(ap_rows, today),
         deposits={d["ref"]: float(d["amount_usd"]) for d in deposits}, suppliers=suppliers, whs_names=whs_rows,
         ar=customer_debt(ar_rows), ap_overdue_usd=ap_overdue(ap_rows, today), backtest=await _backtest(),
+        ap_overdue_by=ap_overdue_by(ap_rows, today),
         onec_balances=onec_groups,
     )
     snap.names = name_index(items)
     try:
         from aipro import policy, sources
 
-        extra = await sources.load(today, await policy.load(), await sku_map(), set(items))
+        pol = await policy.load()
+        apply_one_offs(items, pol.get("one_off_sales") or {}, today)
+        extra = await sources.load(today, pol, await sku_map(), set(items))
         snap.fx_rates, snap.quotes, snap.freight, snap.pipeline = (extra["fx"], extra["quotes"], extra["freight"],
                                                                    extra["pipeline"])
+        snap.promotions = extra["promotions"]
+        apply_promotions(items, snap.promotions, today)
+        weekly_from_daily(items)
         if snap.fx_rates:
             newest = max(v[1] for v in snap.fx_rates.values())
             snap.sources["fx_file"] = SourceInfo("fx_file", datetime.fromisoformat(newest).replace(tzinfo=taken.tzinfo),

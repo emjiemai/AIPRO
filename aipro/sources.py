@@ -24,7 +24,7 @@ from datetime import date, datetime
 from typing import Any
 
 KINDS_UZ = {"quotes": "Етказиб берувчи таклифлари", "freight": "Логистика / фрахт", "fx": "Валюта курслари",
-            "pipeline": "CRM — эҳтимолий буюртмалар"}
+            "pipeline": "CRM — эҳтимолий буюртмалар", "promotions": "Акциялар"}
 HEADERS: dict[str, tuple[str, ...]] = {
     "supplier": ("supplier", "cardcode", "card code", "vendor", "поставщик", "етказиб берувчи", "yetkazib beruvchi"),
     "code": ("sku", "item code", "code", "артикул", "код", "sap code", "supplier code", "товар коди", "part number"),
@@ -46,9 +46,12 @@ HEADERS: dict[str, tuple[str, ...]] = {
     "customer": ("customer", "client", "клиент", "заказчик", "мижоз"),
     "qty": ("qty", "quantity", "количество", "миқдор"),
     "probability": ("probability", "вероятность", "эҳтимол", "prob"),
+    "start": ("start", "start date", "from", "начало", "бошланиши", "бошланиш санаси"),
+    "end": ("end", "end date", "to", "окончание", "конец", "тугаши", "тугаш санаси"),
+    "uplift": ("uplift", "factor", "рост", "коэффициент", "ўсиш"),
     "expected_date": ("expected date", "close date", "ожидаемая дата", "кутилган сана"),
 }
-KIND_COLUMNS = {"pipeline": ("customer", "code", "qty", "probability"), "fx": ("currency", "rate"),
+KIND_COLUMNS = {"promotions": ("code", "start", "end"), "pipeline": ("customer", "code", "qty", "probability"), "fx": ("currency", "rate"),
                 "freight": ("mode", "transit_days"), "quotes": ("supplier", "code", "price")}
 MODES = {"air": "air", "авиа": "air", "самолёт": "air", "road": "road", "truck": "road", "авто": "road",
          "машина": "road", "sea": "sea", "море": "sea", "денгиз": "sea", "rail": "rail", "жд": "rail",
@@ -168,6 +171,14 @@ def _row(kind: str, get: Any, norm_code: Any) -> dict[str, Any]:
         if when is None:
             raise SourceFileError("курс санаси керак")
         return {"currency": cur, "usd_rate": rate if cur != "UZS" or rate < 1 else 1 / rate, "rate_date": _iso(when)}
+    if kind == "promotions":
+        code, start, end = norm_code(str(get("code") or "")), _date(get("start")), _date(get("end"))
+        uplift = _num(get("uplift"), "ўсиш", False)
+        if not code or start is None or end is None or end < start or (end - start).days > 366:
+            raise SourceFileError("код, бошланиш ва тугаш санаси керак (тугаш кейин)")
+        if uplift is not None and not 0.1 <= uplift <= 20:
+            raise SourceFileError("ўсиш 0.1 дан 20 гача коэффициент бўлсин (масалан 1.5)")
+        return {"code": code, "start": _iso(start), "end": _iso(end), "uplift": uplift or 1.0}
     prob = _num(get("probability"), "эҳтимол")
     prob = prob / 100 if prob > 1 else prob
     if not 0 < prob <= 1:
@@ -204,6 +215,8 @@ def summary(kind: str, rows: list[dict[str, Any]], warnings: list[str]) -> str:
         lines.append(escape("; ".join(f"{r['currency']} {r['usd_rate']:g} ({r['rate_date']})" for r in rows[:10])))
     if kind == "pipeline":
         lines.append("Эски CRM рўйхати янгисига алмаштирилади (фақат алоҳида сценарийда ишлатилади).")
+    if kind == "promotions":
+        lines.append("Эски акция рўйхати янгисига алмаштирилади.")
     if warnings:
         lines.append(f"⚠️ {len(warnings)} та қатор ўтказиб юборилди: " + escape("; ".join(warnings[:5])))
     return "\n".join(lines) + "\nСақлансинми?"
@@ -233,7 +246,7 @@ async def take(chat: int, document: dict[str, Any], run_id: uuid.UUID) -> str:
     return f"aipro_source_{kind}_checked"
 
 
-async def decide(draft_id: str, accept: bool, who: int) -> str:
+async def decide(draft_id: str, accept: bool, who: int, director: bool = True) -> str:
     from aipro.db import fetch_one, transaction
 
     try:
@@ -243,6 +256,8 @@ async def decide(draft_id: str, accept: bool, who: int) -> str:
     d = await fetch_one("SELECT * FROM aipro_source_drafts WHERE id = %s", (draft_id,))
     if d is None or d["status"] != "pending":
         return "closed"
+    if not director and int(d["created_by"]) != who:
+        return "not_yours"  # an allowed person saves only the file they sent
     rows = d["rows"] if isinstance(d["rows"], list) else json.loads(d["rows"])
     by = f"telegram:{who}"
     async with transaction() as cur:
@@ -270,6 +285,11 @@ async def decide(draft_id: str, accept: bool, who: int) -> str:
                 """INSERT INTO aipro_pipeline (customer, code, qty, probability, expected_date, uploaded_by)
                    VALUES (%s,%s,%s,%s,%s,%s)""",
                 [(r["customer"], r["code"], r["qty"], r["probability"], r["expected_date"], by) for r in rows])
+        elif accept and d["kind"] == "promotions":
+            await cur.execute("DELETE FROM aipro_promotions")
+            await cur.executemany("INSERT INTO aipro_promotions (code, start_on, end_on, uplift, uploaded_by) "
+                                  "VALUES (%s,%s,%s,%s,%s)",
+                                  [(r["code"], r["start"], r["end"], r["uplift"], by) for r in rows])
         await cur.execute("UPDATE aipro_source_drafts SET status = %s WHERE id = %s",
                           ("saved" if accept else "cancelled", draft_id))
     return "saved" if accept else "cancelled"
@@ -289,11 +309,12 @@ async def load(today: date, pol: Any, sku_map: dict[tuple[str, str], tuple[str, 
                              (today - timedelta(days=int(pol.get("fx_max_age_days"))),)):
         fx[r["currency"]] = [float(r["usd_rate"]), r["rate_date"].isoformat()]
     age = int(pol.get("quote_max_age_days"))
+    norm_items = {norm_code(c): c for c in item_codes}
     quotes = []
     for r in usable([dict(q, uploaded_on=q["uploaded_at"].date().isoformat()) for q in await fetch_all(
             "SELECT * FROM aipro_quotes WHERE uploaded_at > now() - interval '400 days'")], today, age):
         code = norm_code(r["code"])
-        item = code if code in item_codes else (sku_map.get((r["supplier"], code)) or sku_map.get(("*", code))
+        item = norm_items[code] if code in norm_items else (sku_map.get((r["supplier"], code)) or sku_map.get(("*", code))
                                                 or (None, 1.0))[0]
         if item:
             quotes.append({"supplier": r["supplier"], "item_code": item, "price": float(r["price"]),
@@ -310,6 +331,10 @@ async def load(today: date, pol: Any, sku_map: dict[tuple[str, str], tuple[str, 
                  "probability": float(p["probability"]),
                  "expected_date": p["expected_date"].isoformat() if p["expected_date"] else None}
                 for p in await fetch_all("SELECT * FROM aipro_pipeline")]
-    return {"fx": fx, "quotes": quotes,
+    by_norm = {norm_code(c): c for c in item_codes}
+    promotions = [{"item_code": by_norm[norm_code(p["code"])], "start": p["start_on"].isoformat(),
+                   "end": p["end_on"].isoformat(), "uplift": float(p["uplift"])}
+                  for p in await fetch_all("SELECT * FROM aipro_promotions") if norm_code(p["code"]) in by_norm]
+    return {"fx": fx, "promotions": promotions, "quotes": quotes,
             "freight": [{k: f[k] for k in ("supplier", "mode", "route", "pct", "per_unit", "transit_days",
                                            "valid_until")} for f in freight], "pipeline": pipeline}

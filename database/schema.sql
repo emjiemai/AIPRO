@@ -272,3 +272,17 @@ CREATE TABLE IF NOT EXISTS aipro_access (
     set_by            BIGINT       NOT NULL,
     set_at            TIMESTAMPTZ  NOT NULL DEFAULT now()
 );
+
+-- Promotions (/manba, 30.11.2026): past days are left out of the base demand, planned ones raise the forecast.
+ALTER TABLE aipro_source_drafts DROP CONSTRAINT IF EXISTS aipro_source_drafts_kind_check;
+ALTER TABLE aipro_source_drafts ADD CONSTRAINT aipro_source_drafts_kind_check
+    CHECK (kind IN ('quotes', 'freight', 'fx', 'pipeline', 'promotions'));
+CREATE TABLE IF NOT EXISTS aipro_promotions (
+    id           BIGSERIAL    PRIMARY KEY,
+    code         TEXT         NOT NULL,
+    start_on     DATE         NOT NULL,
+    end_on       DATE         NOT NULL CHECK (end_on >= start_on),
+    uplift       NUMERIC      NOT NULL DEFAULT 1,
+    uploaded_by  TEXT,
+    uploaded_at  TIMESTAMPTZ  NOT NULL DEFAULT now()
+);

@@ -11,4 +11,4 @@ Pure parts (no I/O, tested in scripts/selfcheck.py): ``models``, ``policy`` (def
 The language model never calculates: every figure comes from this package's code (the spec's rule).
 """
 
-CODE_VERSION = "aipro-1.0.0"
+CODE_VERSION = "aipro-1.1.0"

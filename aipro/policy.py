@@ -90,6 +90,23 @@ DEFAULTS: dict[str, Any] = {
     "analogues": {},
     # SWOT: a season index below this over the next three months is «season ending».
     "season_end_index": 0.8,
+    # Supplier credit: deferred payments fit inside supplier_credit_usd (above); what is over it is due on arrival.
+    # True: a supplier without an approved credit has none. False: its terms are taken as written.
+    "credit_must_be_approved": False,
+    # One-off project sales: one document line this big a share of 90 days (and at least this many pieces) is proposed
+    # for exclusion; only accepted ones (one_off_sales, by the Director's ✅) are left out of the rate.
+    "one_off_share": 0.5,
+    "one_off_min_qty": 5,
+    "one_off_sales": {},
+    # Delivery before and after transport, days by supplier CardCode or "*": {"production", "booking", "customs",
+    # "local"}; and the delay to allow per transport mode as a share of the transit. Unknown stays unknown.
+    "stage_days": {},
+    "transit_delay_pct": {},
+    # The whole order over suppliers: fixed cost of one more order and smallest order, USD by CardCode.
+    "order_fixed_cost_usd": {},
+    "supplier_min_order_usd": {},
+    # Backtest early when the last 28 days' error is this many times the tested one.
+    "drift_ratio": 1.3,
     # Additional items: at most this many suggested.
     "max_additional_items": 50,
 }

@@ -168,6 +168,18 @@ Over lead time + review interval (horizon): **need = F + U + SS − S − I**, c
   substitutes), T (season ending below `season_end_index` in the next 3 months, product replacement, the low-demand
   and disruption scenarios' effect) — each with its evidence.
 
+## Corrections and gaps closed (30.11, aipro-1.1.0)
+
+* **Variability:** `snapshot.weekly_sales` counts only complete weeks the feed reaches; `weekly_from_daily` takes over at
+  4 weeks of AIPRO's own copy. Fewer than 4 weeks = unknown (Poisson), never zeros.
+* **Credit:** `engine.credit_limit` / `_payments` — deferred balances inside the approved credit, the rest on arrival.
+* **One-off sales:** `snapshot.one_off_candidates` → /taklif → `apply_one_offs` (90 days).
+* **Promotions:** `apply_promotions` (past), `plan_item` (planned × uplift); ONLY with daily sales, else PROMO_IN_HISTORY.
+* **Warehouses:** `warehouse_transfers` = max(firm orders, the warehouse's share of the forecast) until the arrival.
+* **Delivery:** `excel_out.stage_days` + transit + delay by mode; nothing entered = «номаълум (фақат йўл)».
+* **Whole order:** `engine.supplier_mix` — every combination of up to 8 suppliers; lateness first, then landed cost.
+* **Drift:** `learning.drift_check` daily → an early backtest.
+
 ## The workbook (`excel_out.py`)
 
 Summary · Order_Review (every uploaded line: SKU, requested / recommended, decision, dates, supplier, prices, landed

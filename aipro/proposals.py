@@ -19,7 +19,8 @@ from typing import Any
 from aipro.log import setup_logging
 
 log = setup_logging("aipro-proposals")
-KIND_UZ = {"forecast_method": "Прогноз усули", "lead_time": "Етказиб бериш муддати", "sku_map": "Код мослиги"}
+KIND_UZ = {"forecast_method": "Прогноз усули", "lead_time": "Етказиб бериш муддати", "sku_map": "Код мослиги",
+           "one_off": "Бир марталик сотув"}
 
 
 # ------------------------------------------------------------------------------------------------ pure
@@ -101,6 +102,9 @@ def describe(row: dict[str, Any]) -> str:
     if kind == "sku_map":
         return (f"{ev.get('supplier')} коди {ev.get('supplier_code')} → SAP {value.get('item_code')} "
                 f"(«{ev.get('file_name')}», {ev.get('seen')} марта топилмаган)")
+    if kind == "one_off":
+        return (f"{value.get('item')}: {value.get('day')} куни битта ҳужжатда {value.get('qty'):g} дона — 90 кунлик "
+                f"сотувнинг {ev.get('share'):.0%}. Бир марталик лойиҳа бўлса, доимий талабдан чиқарилади")
     return f"{row.get('path')} = {value}"
 
 
@@ -159,6 +163,22 @@ async def decide(pid: int, accept: bool, who: int) -> tuple[str, int | None]:
     await execute("""UPDATE aipro_proposals SET status = 'accepted', decided_at = now(), decided_by = %s,
                      policy_version = %s WHERE id = %s""", (who, version, pid))
     return "accepted", version
+
+
+async def one_offs(lines: list[dict[str, Any]], headers: list[dict[str, Any]], snap: Any, pol: Any) -> int:
+    """Very big single sales → proposals (never left out by themselves; a rejected one is not asked again)."""
+    from aipro.db import fetch_all
+    from aipro.snapshot import one_off_candidates
+
+    asked = {r["path"] for r in await fetch_all("SELECT path FROM aipro_proposals WHERE kind = 'one_off'")}
+    made = 0
+    for key, c in one_off_candidates(lines, headers, snap.items, float(pol.get("one_off_share")),
+                                     float(pol.get("one_off_min_qty"))):
+        path = f"one_off_sales.{key}"
+        if path in asked or key in (pol.get("one_off_sales") or {}):
+            continue
+        made += bool(await propose("one_off", path, {k: c[k] for k in ("item", "day", "qty")}, {"share": c["share"]}))
+    return made
 
 
 async def weekly(snap: Any, pol: Any) -> int:

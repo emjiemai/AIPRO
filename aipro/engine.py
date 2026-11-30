@@ -82,6 +82,10 @@ REASONS: dict[str, str] = {
     "CUSTOMER_OVERDUE": "Мижоз буюртмаси бор, лекин мижознинг муддати ўтган қарзи бор",
     "OMAI_UNUSABLE": "OMAI: омбордаги бир қисми яроқсиз (муддати ўтган / шикастланган) — ҳисобга олинмади",
     "ALT_SUPPLIER": "Бошқа етказиб берувчининг таклифи арзонроқ ёки тезроқ (буюртмага қўшилмаган)",
+    "ONE_OFF_EXCLUDED": "Бир марталик лойиҳа сотуви доимий талабга қўшилмади (директор тасдиқлаган)",
+    "PROMO_EXCLUDED": "Акция кунларидаги сотув оддий талабга қўшилмади",
+    "PROMO_IN_HISTORY": "90 кун ичида акция бўлган, кунлик сотув йўқ — талаб юқори кўриниши мумкин",
+    "PROMO_PLANNED": "Режадаги акция прогнозга қўшилди",
     "ANALOGUE_USED": "Янги товар: тасдиқланган ўхшаш товар сотуви асосида (ишонч паст)",
 }
 
@@ -197,6 +201,14 @@ def plan_item(item: Item, snap: Snapshot, policy: Policy, abc: str, *, target: d
     rate = r.rate * scenario.demand_factor
     days = (horizon_end - today).days
     daily = [rate * policy.season(item.group, (today + timedelta(days=d)).month) for d in range(1, days + 1)]
+    for p in snap.promotions:  # planned promotions (their own file gives the uplift)
+        if p["item_code"] == item.code and float(p.get("uplift") or 1.0) != 1.0:
+            start, end = date.fromisoformat(p["start"][:10]), date.fromisoformat(p["end"][:10])
+            touched = [d for d in range(1, days + 1) if start <= today + timedelta(days=d) <= end]
+            for d in touched:
+                daily[d - 1] *= float(p["uplift"])
+            if touched:
+                notes.append("PROMO_PLANNED")
     forecast = sum(daily)
     if scenario.pipeline:
         from aipro.mapping import norm_code
@@ -232,7 +244,7 @@ def plan_item(item: Item, snap: Snapshot, policy: Policy, abc: str, *, target: d
             raw_need = max(raw_need, cum_dem + SS - S - cum_in)
     if worst_before > 0:
         notes.append("SHORTAGE_BEFORE_ARRIVAL")
-    transfers = warehouse_transfers(item, so_of.get(item.code, []), arrival, today)
+    transfers = warehouse_transfers(item, so_of.get(item.code, []), arrival, today, rate)
     expedite = expedite_lines(po_of.get(item.code, []), shortage_date) if shortage_date else []
     subs = substitutes(item, snap, policy) if (worst_before > 0 or raw_need > 0) else []
     notes += (["TRANSFER_POSSIBLE"] if transfers else []) + (["EXPEDITE_PO"] if expedite else []) + (
@@ -308,31 +320,38 @@ def swot(a: Analysis, snap: Snapshot, policy: Policy) -> list[tuple[str, str, st
     return out
 
 
-def warehouse_transfers(item: Item, so_lines: list, arrival: date, today: date) -> list[dict[str, Any]]:
-    """Warehouses whose own stock can't meet their firm orders due before a new order could arrive, covered from
-    warehouses with stock beyond their own such orders (largest gap first, largest spare first). Pure.
-
-    Only firm orders are counted per warehouse (forecast isn't split by warehouse), so a transfer never takes what a
-    customer already ordered from the giving warehouse. The total need is unchanged — a transfer moves stock, it
-    doesn't add any."""
+def warehouse_transfers(item: Item, so_lines: list, arrival: date, today: date, rate: float = 0.0
+                        ) -> list[dict[str, Any]]:
+    """Warehouses whose own stock can't meet their needs until a new order could arrive, covered from warehouses with
+    stock beyond theirs (largest gap first, largest spare first). A warehouse's need = the larger of its firm orders
+    and its own share of the forecast (its part of the item's 90-day sales; firm orders consume the forecast). Pure.
+    The total need is unchanged — a transfer moves stock, it doesn't add any."""
     stock = {w: q for w, q in item.by_whs.items() if q > 0}
     firm: dict[str, float] = {}
     for so in so_lines:
         if so.qty > 0 and so.whs and max(so.due or today, today) < arrival:
             firm[so.whs] = firm.get(so.whs, 0.0) + so.qty
-    short = {w: q - stock.get(w, 0.0) for w, q in firm.items() if q - stock.get(w, 0.0) > 1e-9}
-    spare = {w: q - firm.get(w, 0.0) for w, q in stock.items() if q - firm.get(w, 0.0) > 1e-9}
+    sold = {w: q for w, q in item.sold_by_whs.items() if q > 0}
+    total = sum(sold.values())
+    ahead = rate * max((arrival - today).days, 0)
+    need = {w: max(firm.get(w, 0.0), ahead * sold.get(w, 0.0) / total if total > 0 else 0.0)
+            for w in set(firm) | set(sold)}
+    usable = set(item.by_whs) | set(firm)  # never towards a warehouse that only appears in old sales (faulty, closed)
+    short = {w: q - stock.get(w, 0.0) for w, q in need.items() if w in usable and q - stock.get(w, 0.0) > 1e-9}
+    spare = {w: q - need.get(w, 0.0) for w, q in stock.items() if q - need.get(w, 0.0) > 1e-9}
     moves = []
-    for to, need in sorted(short.items(), key=lambda kv: (-kv[1], kv[0])):
+    for to, gap in sorted(short.items(), key=lambda kv: (-kv[1], kv[0])):
         for frm in sorted(spare, key=lambda w: (-spare[w], w)):
-            if need <= 1e-9:
+            if gap <= 1e-9:
                 break
-            take = min(need, spare[frm])
+            take = min(gap, spare[frm])
+            if firm.get(to, 0.0) <= stock.get(to, 0.0):  # for the forecast only whole pieces move, never a fraction
+                take = float(math.floor(take + 1e-9))
             if take <= 1e-9:
                 continue
             moves.append({"from": frm, "to": to, "qty": round(take, 4)})
             spare[frm] -= take
-            need -= take
+            gap -= take
     return moves
 
 
@@ -565,7 +584,18 @@ def _priority(r: LineResult) -> tuple:
             r.margin_pct if r.margin_pct is not None else 0.0)
 
 
-def _payments(results: list[LineResult], policy: Policy, scenario: Scenario, today: date) -> list[Payment]:
+def credit_limit(policy: Policy, own_codes: list[str]) -> float | None:
+    """The supplier's approved unused credit; None = its terms are taken as written."""
+    table = policy.get("supplier_credit_usd")
+    for c in own_codes:
+        if c in table:
+            return max(float(table[c]), 0.0)
+    return 0.0 if policy.get("credit_must_be_approved") else None
+
+
+def _payments(results: list[LineResult], policy: Policy, scenario: Scenario, today: date,
+              own_codes: list[str] | None = None) -> list[Payment]:
+    left = credit_limit(policy, own_codes or [])
     default = costing.parse_terms(str(policy.get("default_payment_terms"))) or [costing.Term(1.0, "order")]
     out: list[Payment] = []
     for r in results:
@@ -575,17 +605,27 @@ def _payments(results: list[LineResult], policy: Policy, scenario: Scenario, tod
             costing.parse_terms(r.line.payment_terms) or default)
         cost = costing.UnitCost(r.unit_price_usd, r.landed_unit_usd, (r.landed_unit_usd or 0) - r.unit_price_usd,
                                 "", "", None, None, False)
-        out.extend(costing.schedule(r.line.row_no, r.qty, cost, terms, today, r.eta or today,
-                                    float(policy.get("vat_pct"))))
+        eta = r.eta or today
+        for p in costing.schedule(r.line.row_no, r.qty, cost, terms, today, eta, float(policy.get("vat_pct"))):
+            if left is None or p.what != "balance" or p.day <= eta:
+                out.append(p)
+                continue
+            on_credit = min(p.usd, left)  # deferred only inside the approved credit; the rest is due on arrival
+            left -= on_credit
+            if on_credit > 1e-9:
+                out.append(Payment(p.day, on_credit, p.what, p.line_row))
+            if p.usd - on_credit > 1e-9:
+                out.append(Payment(eta, p.usd - on_credit, "balance_over_credit", p.line_row))
     return out
 
 
 def apply_cash_limit(results: list[LineResult], snap: Snapshot, policy: Policy, scenario: Scenario,
-                     horizon_end: date) -> tuple[list[Payment], float | None, bool, float]:
+                     horizon_end: date, own_codes: list[str] | None = None
+                     ) -> tuple[list[Payment], float | None, bool, float]:
     """Cuts the basket until the dated cash fits, firm customer quantities last. Returns
     (payments, available USD, breach left after cuts, USD cut)."""
     available = costing.cash_available_usd(snap.cash_uzs, policy, scenario.fx_shock)
-    payments = _payments(results, policy, scenario, snap.today)
+    payments = _payments(results, policy, scenario, snap.today, own_codes)
     if available is None:
         return payments, None, False, 0.0
     gap, _ = costing.worst_gap(payments, snap.ap_due, available, horizon_end)
@@ -613,7 +653,7 @@ def apply_cash_limit(results: list[LineResult], snap: Snapshot, policy: Policy, 
             r.decision, r.qty, r.reason, r.order_date, r.eta, r.line_total_usd = HOLD, None, "CASH_LIMIT", None, None, None
         else:
             r.decision, r.reason = ADJUST, "CASH_LIMIT"
-        payments = _payments(results, policy, scenario, snap.today)
+        payments = _payments(results, policy, scenario, snap.today, own_codes)
         gap, _ = costing.worst_gap(payments, snap.ap_due, available, horizon_end)
     return payments, available, gap > 1e-6, cut_usd
 
@@ -676,7 +716,10 @@ def analyse(lines: list[OrderLine], mappings: dict[int, Mapping], snap: Snapshot
                     r.reasons.insert(0, "CASH_UNKNOWN")
         exceptions.append("CASH_UNKNOWN")
     horizon = max([p.horizon_end for p in plans.values()] + [snap.today])
-    payments, available, breach, cut = apply_cash_limit(results, snap, policy, scenario, horizon)
+    payments, available, breach, cut = apply_cash_limit(results, snap, policy, scenario, horizon, supplier_codes)
+    arrears = {c: snap.ap_overdue_by[c] for c in supplier_codes if snap.ap_overdue_by.get(c)}
+    if arrears:
+        exceptions.append("SUPPLIER_ARREARS: " + ", ".join(sorted(arrears)))
     if breach:
         exceptions.append("CASH_LIMIT: firm customer quantities alone exceed the cash — financing decision needed")
 
@@ -694,6 +737,7 @@ def analyse(lines: list[OrderLine], mappings: dict[int, Mapping], snap: Snapshot
         results=results, additional=additional, payments=payments, cash_available_usd=available,
         cash_breach=breach, cash_cut_usd=cut, scenarios=[], exceptions=exceptions, assumptions=assumptions,
     )
+    analysis.mix = supplier_mix(results, snap, policy, supplier_codes)
     if with_scenarios and scenario == BASE:
         analysis.scenarios = [scenario_summary(analysis, BASE)] + [
             scenario_summary(analyse(lines, mappings, snap, policy, supplier=supplier, supplier_codes=supplier_codes,
@@ -740,6 +784,71 @@ def alternatives(r: LineResult, snap: Snapshot, policy: Policy, own_codes: list[
                         "moq_ok": not q.get("moq") or (r.qty or 0) >= float(q["moq"]),
                         "why": "cheaper" if cheaper else "faster"})
     return sorted(out, key=lambda x: (x["landed_unit_usd"], x["lead_days"], x["supplier"]))
+
+
+def supplier_mix(results: list[LineResult], snap: Snapshot, policy: Policy, own_codes: list[str]) -> dict[str, Any]:
+    """The whole order over the suppliers with valid offers: every combination is tried (at most 7 other suppliers);
+    each line goes to the offer that arrives before its shortage, then the cheapest landed; MOQ, the supplier's
+    smallest order and the fixed cost of one more order count. A suggestion only. {} without a better split. Pure."""
+    from itertools import combinations
+
+    lines = [r for r in results if r.decision in (BUY, ADJUST) and r.qty and r.landed_unit_usd is not None]
+    if not lines or not snap.quotes or not own_codes:
+        return {}
+    own = own_codes[0]
+    fixed, smallest = policy.get("order_fixed_cost_usd"), policy.get("supplier_min_order_usd")
+    offers: list[dict[str, tuple[float, date]]] = []
+    for r in lines:
+        mine = {own: (r.landed_unit_usd, r.eta or snap.today)}
+        for q in snap.quotes:
+            rate = policy.fx(q["currency"])
+            if q["item_code"] != r.item_code or q["supplier"] in own_codes or rate is None:
+                continue
+            if q.get("moq") and r.qty < float(q["moq"]):
+                continue
+            offer = (q["price"] * rate * (1 + sum(policy.landed_pct([q["supplier"]]).values())),
+                     snap.today + timedelta(days=int(q.get("lead_days") or policy.get("default_lead_days"))))
+            if q["supplier"] not in mine or offer < mine[q["supplier"]]:
+                mine[q["supplier"]] = offer
+        offers.append(mine)
+    count: dict[str, int] = {}
+    for mine in offers:
+        for c in mine:
+            count[c] = count.get(c, 0) + 1
+    others = sorted((c for c in count if c != own), key=lambda c: (-count[c], c))[:7]
+
+    def late(r: LineResult, eta: date) -> bool:
+        return bool(r.plan and r.plan.shortage_date and eta > r.plan.shortage_date)
+
+    def plan_for(group: tuple[str, ...]) -> tuple[tuple, dict[str, list[str]]] | None:
+        split: dict[str, list[str]] = {}
+        spend: dict[str, float] = {}
+        lates = 0
+        for r, mine in zip(lines, offers, strict=True):
+            options = sorted((late(r, mine[c][1]), mine[c][0], c) for c in group if c in mine)
+            if not options:
+                return None
+            is_late, price, card = options[0]
+            lates += is_late
+            split.setdefault(card, []).append(str(r.item_code))
+            spend[card] = spend.get(card, 0.0) + price * (r.qty or 0)
+        if any(total < float(smallest.get(c) or 0) for c, total in spend.items()):
+            return None
+        cost = sum(spend.values()) + sum(float(fixed.get(c) or 0) for c in spend)
+        return (lates, round(cost, 2), len(spend), tuple(sorted(spend))), split
+
+    base = plan_for((own,))
+    best = base
+    pool = (own, *others)
+    for n in range(1, len(pool) + 1):
+        for group in combinations(pool, n):
+            found = plan_for(group)
+            if found and (best is None or found[0] < best[0]):
+                best = found
+    if best is None or (base is not None and best[0][:2] == base[0][:2]):
+        return {}
+    return {"split": best[1], "late": best[0][0], "cost_usd": best[0][1],
+            "base_late": base[0][0] if base else None, "base_cost_usd": base[0][1] if base else None}
 
 
 def flag_alternatives(results: list[LineResult], snap: Snapshot, policy: Policy, own_codes: list[str]) -> None:
@@ -831,7 +940,7 @@ def fingerprint(a: Analysis) -> str:
              None if r.line_total_usd is None else round(r.line_total_usd, 6)) for r in a.results]
     extra = [(p.item_code, round(p.raw_need, 6)) for p in a.additional]
     pays = [(p.day.isoformat(), round(p.usd, 6), p.what, p.line_row) for p in a.payments]
-    blob = json.dumps([rows, extra, pays, a.scenarios, a.snapshot_id, a.policy_version, a.code_version],
+    blob = json.dumps([rows, extra, pays, a.mix, a.scenarios, a.snapshot_id, a.policy_version, a.code_version],
                       sort_keys=True, default=str)
     return hashlib.sha256(blob.encode()).hexdigest()
 

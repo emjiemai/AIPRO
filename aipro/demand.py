@@ -59,16 +59,22 @@ def xyz_class(weekly: list[float]) -> tuple[str, float | None, bool]:
 
 def daily_rate(item: Item, policy: Policy) -> Rate:
     notes: list[str] = []
-    sold = max(item.sold_90d, 0.0)
+    sold = max(item.sold_90d - item.one_off_90d - item.promo_sold, 0.0)
+    if item.one_off_90d > 0:
+        notes.append("ONE_OFF_EXCLUDED")
+    if item.promo_days:
+        notes.append("PROMO_EXCLUDED")
+    elif item.promo_uncovered:
+        notes.append("PROMO_IN_HISTORY")
     days = item.in_stock_days_90d
     if days is None:
-        days_used = 90
+        days_used = max(90 - item.promo_days, 1)
         notes.append("NO_STOCK_HISTORY")
     else:
         floor = int(policy.get("min_history_days"))
         if days < floor:
             notes.append("SHORT_HISTORY")
-        days_used = max(days, floor, 1)
+        days_used = max(days - item.promo_days, floor, 1)
     rate = sold / days_used if sold > 0 else 0.0
     xyz, _cv, intermittent = xyz_class(item.weekly_sales)
     if intermittent:

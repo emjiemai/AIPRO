@@ -101,10 +101,11 @@ def test_aipro() -> None:
 
     # ---- acceptance 1: one sale / one PO counts once; partial receipts reduce the remaining inbound
     sales_line = {"ObjType": "13", "DocEntry": 7, "LineNum": 0, "ItemCode": "X", "Quantity": 3, "DocDate": "2026-11-20"}
-    weekly = snapshot.weekly_sales([sales_line, dict(sales_line)], [], today)
+    reach = {"DocEntry": 99, "LineNum": 0, "ItemCode": "W", "Quantity": 1, "DocDate": "2026-10-10"}  # a 6-week feed
+    weekly = snapshot.weekly_sales([sales_line, dict(sales_line), reach], [], today)
     check("1: a sales line pushed twice counts once", sum(weekly["X"]), 3.0)
     credit = {"ObjType": "14", "DocEntry": 8, "LineNum": 0, "ItemCode": "X", "Quantity": 1, "DocDate": "2026-11-21"}
-    check("1: a credit note nets the week", sum(snapshot.weekly_sales([sales_line, credit], [], today)["X"]), 2.0)
+    check("1: a credit note nets the week", sum(snapshot.weekly_sales([sales_line, credit, reach], [], today)["X"]), 2.0)
     po_rows = [{"DocEntry": 5, "LineNum": 0, "ItemCode": "X", "Quantity": 10, "OpenQty": 4, "ShipDate": "2026-12-10",
                 "CardCode": "S1"}]
     lines_once = snapshot.open_lines(po_rows + po_rows)
@@ -1095,7 +1096,7 @@ def test_files_suppliers_shared() -> None:
     pipe = next(s_ for s_ in a.scenarios if s_["scenario"] == "pipeline")
     check("the CRM pipeline is a separate scenario: more there, the decision itself unchanged",
           (pipe["recommended_units"] > base["recommended_units"], r.qty == base["recommended_units"]), (True, True))
-    log_rows = excel_out.logistics_rows(a, snap)
+    log_rows = excel_out.logistics_rows(a, snap, pol.build({}))
     check("logistics options against the customer's date", [(x_[1], x_[7]) for x_ in log_rows],
           [("air", f"{today + timedelta(days=10):%d.%m.%Y} гача"), ("sea", "кечикади")])
 
@@ -1342,6 +1343,149 @@ def test_admin() -> None:
         admin._say, admin._panel, api._say = real_say
 
 
+def test_gaps() -> None:
+    """2026-11-30: the short sales feed is never read as zero weeks; supplier credit, one-off sales, promotions,
+    delivery stages, per-warehouse forecast, whole-order split, drift, /manba for allowed roles."""
+    print("AIPRO — variability, credit, one-offs, promotions, delivery, split, drift")
+    import io
+    from datetime import datetime, timedelta, timezone
+
+    from openpyxl import Workbook
+
+    from aipro import demand, engine, excel_out, learning, snapshot, sources
+    from aipro import policy as pol
+    from aipro.models import Item, LineResult, Mapping, OpenLine, OrderLine, Snapshot, SourceInfo
+
+    today = date(2026, 11, 30)
+    now = datetime(2026, 11, 30, 9, tzinfo=timezone.utc)
+    srcs = {n: SourceInfo(n, now) for n in ("sap_stock", "sap_po", "sap_so", "sap_sales", "sap_products")}
+
+    def feed(days, qty=2):
+        return [{"ObjType": "13", "DocEntry": d, "LineNum": 0, "ItemCode": "X", "Quantity": qty,
+                 "DocDate": str(today - timedelta(days=d))} for d in range(0, days)]
+
+    w14 = snapshot.weekly_sales(feed(15), [], today)
+    check("SAP's 14-day feed gives 2 weeks, not 6 with four invented zeros", w14["X"], [14.0, 14.0])
+    r14 = demand.daily_rate(Item("X", sold_90d=180, in_stock_days_90d=90, weekly_sales=w14["X"]), pol.build({}))
+    check("…so a steady item is not called intermittent and its variability is not inflated",
+          (r14.intermittent, round(r14.sigma, 2)), (False, 1.41))
+    w43 = snapshot.weekly_sales(feed(43), [], today)
+    check("a long feed gives its real weeks; an item without sales in them is zeros", (w43["X"], w43[""]),
+          ([14.0] * 6, [0.0] * 6))
+    own = Item("X", daily_sales=[2.0] * 62)
+    snapshot.weekly_from_daily({"X": own})
+    check("AIPRO's own history gives the weeks once it has four", (len(own.weekly_sales), set(own.weekly_sales)),
+          (8, {14.0}))
+    young = Item("Y", daily_sales=[2.0] * 20, weekly_sales=[1.0])
+    snapshot.weekly_from_daily({"Y": young})
+    check("…not before", young.weekly_sales, [1.0])
+
+    # ---- one-off sales
+    items = {"X": Item("X", sold_90d=100, in_stock_days_90d=90, daily_sales=[0.0] * 80 + [60.0] + [1.0] * 9)}
+    big = [{"ObjType": "13", "DocEntry": 5, "LineNum": 1, "ItemCode": "X", "Quantity": 60, "DocDate": "2026-11-20"},
+           {"ObjType": "13", "DocEntry": 6, "LineNum": 0, "ItemCode": "X", "Quantity": 4, "DocDate": "2026-11-21"},
+           {"ObjType": "14", "DocEntry": 7, "LineNum": 0, "ItemCode": "X", "Quantity": 70, "DocDate": "2026-11-21"}]
+    found = snapshot.one_off_candidates(big + big, [], items, 0.5, 5)
+    check("one very big sale is a candidate, once; small sales and returns are not", [k for k, _c in found], ["5-1"])
+    check("a candidate alone changes nothing", demand.daily_rate(items["X"], pol.build({})).rate, 100 / 90)
+    snapshot.apply_one_offs(items, {"5-1": {"item": "X", "day": "2026-11-20", "qty": 60}}, today)
+    r1 = demand.daily_rate(items["X"], pol.build({}))
+    check("an accepted one leaves the recurring demand (and the daily history)",
+          (round(r1.rate, 4), "ONE_OFF_EXCLUDED" in r1.notes, items["X"].daily_sales[80]), (round(40 / 90, 4), True, 0.0))
+    old = {"X": Item("X", sold_90d=100)}
+    snapshot.apply_one_offs(old, {"1-1": {"item": "X", "day": "2026-06-01", "qty": 60}}, today)
+    check("…and is forgotten after 90 days", old["X"].one_off_90d, 0.0)
+
+    # ---- promotions
+    promo = [{"item_code": "X", "start": "2026-11-20", "end": "2026-11-21", "uplift": 1.0}]
+    it = {"X": Item("X", sold_90d=100, in_stock_days_90d=90, daily_sales=[1.0] * 80 + [10.0, 10.0] + [1.0] * 8)}
+    snapshot.apply_promotions(it, promo, today)
+    r2 = demand.daily_rate(it["X"], pol.build({}))
+    check("promotion days and their sales are left out of the base demand",
+          (it["X"].promo_sold, it["X"].promo_days, round(r2.rate, 4)), (20.0, 2, round(80 / 88, 4)))
+    bare = {"X": Item("X", sold_90d=100, in_stock_days_90d=90)}
+    snapshot.apply_promotions(bare, promo, today)
+    check("without daily sales it is only flagged, never guessed",
+          (demand.daily_rate(bare["X"], pol.build({})).rate, bare["X"].promo_uncovered), (100 / 90, True))
+    x = Item("X", on_hand=0, sold_90d=90, in_stock_days_90d=90, sales_value_90d=9000, weekly_sales=[7] * 6, last_price=10)
+    plain = engine.plan_item(x, Snapshot("s", now, today, {"X": x}, [], [], srcs), pol.build({}), "A")
+    planned = engine.plan_item(x, Snapshot("s", now, today, {"X": x}, [], [], srcs, promotions=[
+        {"item_code": "X", "start": "2026-12-01", "end": "2026-12-10", "uplift": 2.0}]), pol.build({}), "A")
+    check("a planned promotion raises the forecast by its own factor on its own days only",
+          (round(planned.U - plain.U, 6), "PROMO_PLANNED" in planned.notes), (10.0, True))
+
+    # ---- per-warehouse forecast
+    wh = Item("X", on_hand=100, by_whs={"01": 10, "05": 90}, sold_by_whs={"01": 80, "05": 20, "99": 5})
+    moves = engine.warehouse_transfers(wh, [], today + timedelta(days=45), today, rate=1.0)
+    check("a shop that will sell out before the order arrives gets whole pieces from the one with spare; an old or "
+          "faulty warehouse gets nothing", moves, [{"from": "05", "to": "01", "qty": 24.0}])
+    check("firm orders at the giving warehouse stay there", engine.warehouse_transfers(
+        wh, [OpenLine(1, 0, "X", 85, today + timedelta(days=3), "C", whs="05")], today + timedelta(days=45), today, 1.0),
+        [{"from": "05", "to": "01", "qty": 5.0}])
+
+    # ---- supplier credit
+    def pay(policy, codes=("V1",)):
+        r = LineResult(OrderLine(2, "1", "X", qty=10, payment_terms="net 60"), "BUY", 10.0, 10.0, item_code="X",
+                       unit_price_usd=100.0, landed_unit_usd=100.0, eta=today + timedelta(days=30))
+        return [((p.day - today).days, round(p.usd, 2)) for p in engine._payments([r], pol.build(dict(
+            {"vat_pct": 0}, **policy)), engine.BASE, today, list(codes))]
+
+    check("credit: terms as written; inside the limit; what is over it is due on arrival; none approved → all on arrival",
+          [pay({}), pay({"supplier_credit_usd": {"V1": 5000}}), pay({"supplier_credit_usd": {"V1": 300}}),
+           pay({"credit_must_be_approved": True})],
+          [[(90, 1000.0)], [(90, 1000.0)], [(90, 300.0), (30, 700.0)], [(30, 1000.0)]])
+    check("overdue bills per supplier", snapshot.ap_overdue_by(
+        [{"CardCode": "V1", "DocTotal": 100, "PaidToDate": 40, "DocDueDate": "2026-11-01"},
+         {"CardCode": "V2", "DocTotal": 100, "PaidToDate": 0, "DocDueDate": "2026-12-20"}], today), {"V1": 60.0})
+
+    # ---- whole order over suppliers
+    def result(row, code, qty, price):
+        return LineResult(OrderLine(row, str(row), code, qty=qty), "BUY", qty, qty, item_code=code, unit_price_usd=price,
+                          landed_unit_usd=price, eta=today + timedelta(days=45))
+
+    res = [result(2, "A", 10, 100.0), result(3, "B", 10, 100.0)]
+    quotes = [{"supplier": "V2", "item_code": "A", "price": 80.0, "currency": "USD", "moq": None, "lead_days": 40},
+              {"supplier": "V3", "item_code": "B", "price": 95.0, "currency": "USD", "moq": 50, "lead_days": 40}]
+    snap = Snapshot("s", now, today, {}, [], [], srcs, quotes=quotes)
+    mix = engine.supplier_mix(res, snap, pol.build({}), ["V1"])
+    check("the split takes the cheaper offer and skips one whose MOQ isn't reached",
+          (mix["split"], mix["cost_usd"], mix["base_cost_usd"]), ({"V1": ["B"], "V2": ["A"]}, 1800.0, 2000.0))
+    check("…not when one more order costs more than it saves", engine.supplier_mix(
+        res, snap, pol.build({"order_fixed_cost_usd": {"V2": 250}}), ["V1"]), {})
+    check("…nor below the supplier's smallest order", engine.supplier_mix(
+        res, snap, pol.build({"supplier_min_order_usd": {"V2": 900}}), ["V1"]), {})
+    check("no offers → no split", engine.supplier_mix(res, Snapshot("s", now, today, {}, [], [], srcs), pol.build({}),
+                                                     ["V1"]), {})
+
+    # ---- delivery stages
+    so = [OpenLine(1, 0, "X", 3, today + timedelta(days=20), "C1")]
+    sn = Snapshot("s", now, today, {"X": x}, [], so, srcs, freight=[
+        {"supplier": "*", "mode": "air", "route": "", "pct": 0.1, "per_unit": None, "transit_days": 5, "valid_until": None}])
+    a = engine.analyse([OrderLine(2, "1", "X", qty=50, price=10, currency="USD")], {2: Mapping("X", how="item_code")}, sn,
+                       pol.build({}), supplier="V1", supplier_codes=["V1"])
+    bare_row = excel_out.logistics_rows(a, sn, pol.build({}))[0]
+    full_row = excel_out.logistics_rows(a, sn, pol.build({"stage_days": {"*": {"production": 10, "customs": 4}},
+                                                          "transit_delay_pct": {"air": 0.5}}))[0]
+    check("delivery: without stages only transit is claimed and it says so", (bare_row[4], bare_row[9]),
+          (today + timedelta(days=5), "номаълум (фақат йўл)"))
+    check("…with stages and a delay it may be late for the customer", (full_row[4], full_row[7], full_row[8]),
+          (today + timedelta(days=19), "кечикиши мумкин", today + timedelta(days=22)))
+
+    # ---- drift, promotions file
+    check("drift: clearly worse than tested → test again; as tested, or too few → no",
+          (learning.drifted([(20.0, 10.0)] * 20, 0.5, 1.3, 20), learning.drifted([(14.0, 10.0)] * 20, 0.5, 1.3, 20),
+           learning.drifted([(20.0, 10.0)] * 5, 0.5, 1.3, 20)), (True, False, False))
+    wb = Workbook()
+    for row in (["Code", "Start", "End", "Uplift"], ["x 1", "01.12.2026", "10.12.2026", 1.5],
+                ["Y", "10.12.2026", "01.12.2026", 2]):
+        wb.active.append(row)
+    b = io.BytesIO()
+    wb.save(b)
+    kind, rows, warn = sources.read(b.getvalue(), "p.xlsx")
+    check("promotions file read; an end before its start is refused", (kind, rows, len(warn)), (
+        "promotions", [{"code": "X1", "start": "2026-12-01", "end": "2026-12-10", "uplift": 1.5}], 1))
+
+
 def main() -> int:
     test_aipro()
     test_service()
@@ -1354,6 +1498,7 @@ def main() -> int:
     test_analogues_swot()
     test_agent()
     test_admin()
+    test_gaps()
     if FAILURES:
         print(f"\n{len(FAILURES)} check(s) FAILED:")
         for label in FAILURES:

@@ -252,6 +252,36 @@ async def run_backtest(today: date) -> dict[str, Any]:
             "candidates": len(candidates)}
 
 
+def drifted(pairs: list[tuple[float, float]], tested_wape: float | None, ratio: float, min_points: int) -> bool:
+    """Whether the forecasts of 28 days ago missed clearly more than the backtest promised. Pure."""
+    sold = sum(a for _f, a in pairs)
+    if tested_wape is None or tested_wape <= 0 or len(pairs) < min_points or sold <= 0:
+        return False
+    return sum(abs(f - a) for f, a in pairs) / sold > ratio * tested_wape
+
+
+async def drift_check(today: date) -> bool:
+    """The daily look at the last finished forecasts; True = the backtest should run now, not on Sunday."""
+    from aipro import policy
+    from aipro.db import fetch_all
+
+    made = (await fetch_all("SELECT max(made_on) AS d FROM aipro_forecasts WHERE made_on <= %s",
+                            (today - timedelta(days=HORIZON),)))[0]["d"]
+    last = (await fetch_all("SELECT max(run_on) AS d FROM aipro_backtests"))[0]["d"]
+    if made is None or last is None or (today - last).days < 3:
+        return False
+    rows = await fetch_all(
+        """SELECT f.forecast_qty, coalesce(sum(s.qty), 0) AS sold FROM aipro_forecasts f
+           LEFT JOIN aipro_sales_daily s ON s.item_code = f.item_code AND s.day >= f.made_on AND s.day < f.made_on + 28
+           WHERE f.made_on = %s GROUP BY f.item_code, f.method, f.horizon_days, f.forecast_qty""", (made,))
+    tested = await fetch_all("""SELECT wape FROM aipro_backtests WHERE run_on = %s AND method = 'current'
+                                AND segment = 'all'""", (last,))
+    pol = await policy.load()
+    return drifted([(float(r["forecast_qty"]), float(r["sold"])) for r in rows],
+                   float(tested[0]["wape"]) if tested and tested[0]["wape"] is not None else None,
+                   float(pol.get("drift_ratio")), int(pol.get("backtest_min_points")))
+
+
 async def daily(now: datetime, run_id: uuid.UUID) -> dict[str, Any]:
     """06:00: AIPRO's copy of yesterday's sales, and today's forecasts."""
     from aipro import mgmg, policy, snapshot
@@ -260,5 +290,12 @@ async def daily(now: datetime, run_id: uuid.UUID) -> dict[str, Any]:
     heads, _ = await mgmg.sap_latest("sales")
     stored = await store_daily_sales(lines, heads)
     snap = await snapshot.load(run_id, with_cash=False)
-    recorded = await record_forecasts(snap, await policy.load(), now.date())
-    return {"sales_rows": stored, "forecasts": recorded}
+    pol = await policy.load()
+    recorded = await record_forecasts(snap, pol, now.date())
+    from aipro import proposals
+
+    one_offs = await proposals.one_offs(lines, heads, snap, pol)
+    out: dict[str, Any] = {"sales_rows": stored, "forecasts": recorded, "one_offs": one_offs}
+    if now.weekday() != 6 and await drift_check(now.date()):  # Sunday tests anyway
+        out["drift_backtest"] = await run_backtest(now.date())
+    return out

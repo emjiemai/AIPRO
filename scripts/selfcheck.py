@@ -1186,6 +1186,10 @@ def test_agent() -> None:
           (agent.fallback_route("010-02810-10 дан 30 та олсак", u)[1]["items"],
            agent.fallback_route("Garmin Distribution учун буюртма тайёрла", u)[1]["supplier"]),
           ([{"item": "010-02810-10", "qty": 30.0}], "Garmin Distribution"))
+    check("a name with no code: «… дан қанча қолди?» → that item's status (a written code still wins)",
+          (agent.fallback_route("Fenix 8 Pro дан қанча қолди?", u),
+           agent.fallback_route("Fenix 8 дан қанча қолди? 010-02810-10", u)[1]),
+          (("item_status", {"items": ["Fenix 8 Pro"]}), {"items": ["010-02810-10"]}))
     check("only the Director's actions for the Director", ("approve_last" in agent.allowed_actions(d),
                                                          "approve_last" in agent.allowed_actions(u)), (True, False))
     msg = "Fenix 8 дан 30 та олсак, Garmin Distribution дан"
@@ -1486,6 +1490,33 @@ def test_gaps() -> None:
         "promotions", [{"code": "X1", "start": "2026-12-01", "end": "2026-12-10", "uplift": 1.5}], 1))
 
 
+def test_demo() -> None:
+    """2026-12-03: the boss demo (scripts/demo_bot.py) — a made-up world, marked ДЕМО, that never reaches the real
+    service; its sample order reads as an order."""
+    print("AIPRO — demo data")
+    import asyncio
+    from datetime import date
+
+    from aipro import demo, excel_in
+
+    world = demo.Data(date(2026, 12, 3))
+    names = [p["ItemName"] for p in world.kinds["products"]]
+    check("every demo product, supplier and customer is marked ДЕМО/DEMO",
+          all("ДЕМО" in n for n in names) and all("DEMO" in v for v in {**demo.SUPPLIERS, **demo.CUSTOMERS}.values()),
+          True)
+    check("the same world every run of a day", demo.Data(date(2026, 12, 3)).kinds["item_sales_90d"],
+          world.kinds["item_sales_90d"])
+    check("90 days of history for each item", len(world.history), 90 * len(demo.ITEMS))
+    parsed = excel_in.parse(asyncio.run(demo.order_file()), "AIPRO_DEMO_buyurtma.xlsx")
+    check("the sample order reads as six lines (W99-NEW is the unknown code)",
+          [ln.code for ln in parsed.lines], ["W01", "W02", "W03", "W04", "W05", "W99-NEW"])
+    import re
+
+    users = [f.name for f in (Path(__file__).resolve().parent.parent / "aipro").glob("*.py") if f.name != "demo.py"
+             and re.search(r"\bimport\b[^\n]*\bdemo\b|aipro\.demo", f.read_text(encoding="utf-8"))]
+    check("the real service never imports the demo", users, [])
+
+
 def main() -> int:
     test_aipro()
     test_service()
@@ -1499,6 +1530,7 @@ def main() -> int:
     test_agent()
     test_admin()
     test_gaps()
+    test_demo()
     if FAILURES:
         print(f"\n{len(FAILURES)} check(s) FAILED:")
         for label in FAILURES:

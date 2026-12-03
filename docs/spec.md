@@ -197,6 +197,13 @@ columns required, else refused. Totals rows skipped. Mapping: `aipro_sku_map` (s
 factor), then the SAP code (any case), then an exact unique item name; otherwise HOLD. A unit other than pieces needs
 its factor in the map.
 
+## Demo (3.12)
+
+`scripts/demo_bot.py` runs the unchanged AIPRO (server, engine, agent, autopilot) on a local Postgres with
+`aipro/demo.py` standing in for the `aipro.mgmg` reads: a made-up world marked ДЕМО/DEMO, built so one sample order
+gets all five decisions plus a transfer, an earlier-delivery ask, SWOT and an overdue customer. A separate demo bot is
+read by polling; the real bot and any bot with a webhook are refused. Nothing of the real service imports it.
+
 ## Tables
 
 `aipro_policy` (versioned JSON; `policy.DEFAULTS` fill gaps; unknown keys refused) · `aipro_sku_map` ·

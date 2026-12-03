@@ -35,6 +35,7 @@ Built to EMJIEM's «AIPRO AI Procurement Agent Build Specification» — details
 
 | Code | What |
 | --- | --- |
+| 2026-12-03 | **Boss demo** (`scripts/demo_bot.py`, `aipro/demo.py`): AIPRO's real code on a made-up world (10 ДЕМО items, 3 suppliers, 90 days of sales, open POs/orders, debts) on the local Postgres, through a separate demo bot by polling; the sample order shows BUY, ADJUST, WAIT, DO NOT ORDER and HOLD, a transfer, SWOT and an overdue customer. Refuses the real bot and any bot with a webhook. The keyword fallback now reads «<name> дан қанча қолди?» without a code as that item's status. |
 | `aipro/app.py` | FastAPI: `/telegram/webhook/{secret}`, `/health`; sets the webhook at start; the 10-minute loop |
 | `aipro/flow.py` | the `/xarid` conversation, the workbook delivery, ✅ / ❌ |
 | `aipro/watch.py` | re-checks open analyses after each SAP push; 08:30 shortage list; nightly prune |
@@ -145,6 +146,20 @@ python -m pyflakes aipro scripts
 
 Commit only when both pass, then `git push` — Render deploys `main`. Test with a **separate test bot** locally,
 never the production token (its webhook belongs to aipro-api).
+
+### Demo on this PC (made-up data)
+
+To show AIPRO without any company data: create a **separate demo bot** in @BotFather (never @mgmaiprobot), then
+
+```
+D:\MGM\mgmg-agents\.venv\Scripts\python.exe D:\MGM\AIPRO\scripts\demo_bot.py
+```
+
+and paste its token (hidden, not saved). It starts the local Postgres (`D:\MGM\localdb`, database `aipro_demo`),
+AIPRO's own server on http://127.0.0.1:8800/health and polls the demo bot (no webhook, no public address). Every
+product, supplier, customer and sale comes from `aipro/demo.py` and is marked ДЕМО/DEMO; whoever writes to the demo
+bot is its Director. In the bot: /start sends a sample supplier order and what to try; /demo_morning runs the 08:30
+autopilot now. It runs only while the window is open; Ctrl+C stops it. The real service never imports `aipro/demo.py`.
 
 ## 6. Change log
 

@@ -125,6 +125,10 @@ def fallback_route(text: str, role: str) -> tuple[str, dict[str, Any]]:
             n = float(qty.group(1)) if qty else None
             return "check_items", {"items": [{"item": c, "qty": n} for c in codes], "supplier": None}
         return "item_status", {"items": codes}
+    left = re.search(r"^(.+?)\s*(?:\bдан|\bdan|\bнинг|\bning)?\s+(?:қанча|qancha|сколько|нечта)\b.*(?:қолди|qoldi|остал|бор|bor)",
+                     text, re.IGNORECASE)
+    if left and left.group(1).strip():  # «ДЕМО соат A1 дан қанча қолди?» — a name, no code
+        return "item_status", {"items": [left.group(1).strip()]}
     return "help", {}
 
 
